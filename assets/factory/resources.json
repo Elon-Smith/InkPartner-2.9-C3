@@ -1,0 +1,61 @@
+{
+  "release": "ink29-20261117-r4-io0",
+  "resource_version": "e7f8be32db30b2c270634947ab10a89a14ada2d993cde363e50ea18f9284bbee",
+  "artwork_version": "0d3490c7aacdbc8bee8ea94fc90442b1aaf0a16a625ef988d61b6e6e06839c49",
+  "resources": [
+    {
+      "name": "font10",
+      "size": 5120,
+      "crc32": 3054856357,
+      "sha256": "6b3a64eb40ccd7a0b0ceb86ea83f89a1230e6f26355440eb1ca614bcdb43976b"
+    },
+    {
+      "name": "font12",
+      "size": 1572864,
+      "crc32": 4028284307,
+      "sha256": "35ecf92d2e945b85c7e938f4b267789b55cd5a14f7f0f3bb0cfaa488e5bb0ded"
+    },
+    {
+      "name": "font32",
+      "size": 32768,
+      "crc32": 2131925119,
+      "sha256": "68bf6fbe5683abae4b233b74ff6d378de13372c3655d39e9006cd6e5c6950264"
+    },
+    {
+      "name": "font60",
+      "size": 122880,
+      "crc32": 1412012454,
+      "sha256": "b230cf5ef756ceb66aa83fff027f584a4f95d776d1a093be96f1cdad3f5a7fd5"
+    },
+    {
+      "name": "font70",
+      "size": 161280,
+      "crc32": 552108881,
+      "sha256": "cc351d5e975c18e0e2311509449a9fd9e2e6f43fd31352173a98a7e67d9a324f"
+    },
+    {
+      "name": "weathericon",
+      "size": 30720,
+      "crc32": 2921778062,
+      "sha256": "97b099d0201782a1916089af4c111480ae4cc25184cfcf539d4a158284c522f1"
+    },
+    {
+      "name": "weathericon32",
+      "size": 7680,
+      "crc32": 3266043755,
+      "sha256": "84acd9ed5450650d98d37a79217e0d799243b8e4a4dbe336dbc13607b8d2d001"
+    },
+    {
+      "name": "weathericon50",
+      "size": 21000,
+      "crc32": 580329946,
+      "sha256": "ee32550eb12e0f1abbe374a02ffe73d9824f252d2a49e10419aa1c714e71450f"
+    },
+    {
+      "name": "weathericon80",
+      "size": 48000,
+      "crc32": 4083891971,
+      "sha256": "5f3da5e4fedfc062fe957da171e2ba8677621f5ccbaf452e8f6ed6e758c679e8"
+    }
+  ]
+}

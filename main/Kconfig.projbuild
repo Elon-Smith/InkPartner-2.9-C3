@@ -1,0 +1,66 @@
+menu "Weather station"
+
+config WEATHER_DIAGNOSTICS
+    bool "Verbose serial diagnostics"
+    default n
+    help
+        Enables per-step diagnostics without adding a startup delay.
+
+config WEATHER_DYNAMIC_FREQUENCY
+    bool "Experimental 40-160 MHz dynamic frequency scaling"
+    default n
+    select PM_ENABLE
+    help
+        Keep disabled in daily builds until same-condition energy measurements
+        show a repeatable saving. SPI uses its driver's PM lock. Automatic
+        light sleep remains disabled and panel wait timings are unchanged.
+
+config WEATHER_EPD_LIGHT_SLEEP
+    bool "Light-sleep the MCU while the EPD_2IN9D is busy"
+    default y
+    help
+        During BUSY waits (20 ms slices, early GPIO wake on BUSY ready) and
+        fixed panel delays of 10 ms or more, the C3 light-sleeps instead of
+        idling at full clock. Only for EPD_2IN9D and only while Wi-Fi is not
+        started (never with the portal AP). Panel commands, delays, timeouts
+        and waveforms are unchanged. Disable for an A/B power measurement.
+
+config WEATHER_TIMEZONE
+    string "POSIX time zone"
+    default "CST-8"
+
+menu "Board pins (GPIO numbers)"
+config WEATHER_PIN_EPD_SCLK
+    int "EPD SCLK"
+    default 6
+config WEATHER_PIN_EPD_MOSI
+    int "EPD MOSI"
+    default 7
+config WEATHER_PIN_EPD_CS
+    int "EPD CS"
+    default 10
+config WEATHER_PIN_EPD_DC
+    int "EPD DC"
+    default 4
+config WEATHER_PIN_EPD_RST
+    int "EPD RST"
+    default 5
+config WEATHER_PIN_EPD_BUSY
+    int "EPD BUSY"
+    default 3
+config WEATHER_PIN_BUTTON
+    int "Configuration button (active low)"
+    default 0
+endmenu
+
+config WEATHER_EPD_2IN9D_SPI_HZ
+    int "EPD_2IN9D SPI clock (Hz)"
+    default 1000000
+    help
+        1 MHz is the clock validated on Board1.
+
+config WEATHER_EPD_WX29_SPI_HZ
+    int "WX29 (HINK-E029A01) SPI clock (Hz)"
+    default 20000000
+
+endmenu

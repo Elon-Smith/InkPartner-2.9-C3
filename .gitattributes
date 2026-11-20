@@ -1,0 +1,15 @@
+# Preserve CAD exports and bitmap/font resources byte for byte.
+*.step binary
+*.stl binary
+*.f3d binary
+*.ttf binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.pdf binary
+*.zip binary
+*.bin binary
+assets/fs/* binary
+
+# Keep the upstream font license intact, including its final blank line.
+assets/factory/fonts/OFL.txt whitespace=-blank-at-eof

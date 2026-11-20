@@ -1,0 +1,62 @@
+# Target and flash: ESP32-C3, 4 MB, DIO 40 MHz (Board1).
+CONFIG_IDF_TARGET="esp32c3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+
+# Minute wakes: the bootloader loads the app without re-hashing the whole
+# ~1.1 MB image after deep sleep (ESP-IDF "Improving Startup Time"). Power-on,
+# reset, panic and watchdog boots still fully validate it. Board1 has no secure
+# boot and a single factory app (no OTA switch), the documented preconditions.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+
+# MCU light sleep during EPD_2IN9D BUSY waits (Kconfig help: Weather station).
+CONFIG_WEATHER_EPD_LIGHT_SLEEP=y
+
+# Partition layout is shared with the previous Arduino firmware so the NVS and
+# LittleFS (fonts + /config.json) partitions survive an application update.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Console on UART0 (CH343, TX21/RX20), 115200 baud; no USB-JTAG console.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+CONFIG_FREERTOS_HZ=1000
+# The setup page validates weather over TLS on the main task (portal session,
+# certificate bundle, news). Static analysis put that path near the old 10 KB
+# limit before indirect calls; 16 KB leaves margin (DRAM has ~185 KB free).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+# CONFIG_WEATHER_DIAGNOSTICS is not set
+# CONFIG_WEATHER_DYNAMIC_FREQUENCY is not set
+# CONFIG_PM_ENABLE is not set
+# GPIO0 must keep its pull-up even when waiting for button release (HIGH).
+# CONFIG_ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS is not set
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+
+# LittleFS geometry identical to Arduino-ESP32 3.3.12 (joltwallet/littlefs 1.22.3).
+CONFIG_LITTLEFS_MAX_PARTITIONS=3
+CONFIG_LITTLEFS_PAGE_SIZE=256
+CONFIG_LITTLEFS_OBJ_NAME_LEN=64
+CONFIG_LITTLEFS_READ_SIZE=128
+CONFIG_LITTLEFS_WRITE_SIZE=128
+CONFIG_LITTLEFS_LOOKAHEAD_SIZE=128
+CONFIG_LITTLEFS_CACHE_SIZE=512
+CONFIG_LITTLEFS_BLOCK_CYCLES=512
+CONFIG_LITTLEFS_USE_MTIME=y
+CONFIG_LITTLEFS_MTIME_USE_SECONDS=y
+
+# NTP: ntp.aliyun.com and cn.pool.ntp.org
+CONFIG_LWIP_SNTP_MAX_SERVERS=2
+
+# Start SNTP immediately (no random startup delay) to fit the 3 s budget.
+# CONFIG_LWIP_SNTP_STARTUP_DELAY is not set
+
+# CA trust for weather.com.cn (validated HTTPS, no insecure fallback).
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y

@@ -1,0 +1,105 @@
+#include "portal/portal.h"
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include "cJSON.h"
+#include "config/validate.h"
+#include "weather/weather_parse.h"
+namespace portal {
+namespace {
+struct Delete { void operator()(cJSON* p) const { cJSON_Delete(p); } };
+bool value(const cJSON* doc, const char* name, std::string& out) {
+  const cJSON* p = cJSON_GetObjectItemCaseSensitive(doc, name);
+  if (!p) return true;
+  if (!cJSON_IsString(p) || !p->valuestring) return false;
+  out = p->valuestring; return true;
+}
+bool number(const cJSON* doc, const char* name, int& out, int low, int high) {
+  const cJSON* p = cJSON_GetObjectItemCaseSensitive(doc, name);
+  if (!p) return true;
+  if (!cJSON_IsNumber(p) || !std::isfinite(p->valuedouble) || p->valuedouble < low ||
+      p->valuedouble > high || std::floor(p->valuedouble) != p->valuedouble) return false;
+  out = static_cast<int>(p->valuedouble); return true;
+}
+}
+bool applyPatch(const std::string& json, Draft& draft, std::string& error) {
+  error = "设置格式不正确，请检查后重试";
+  if (json.size() > 2048 || json.find("\\u0000") != std::string::npos) return false;
+  std::unique_ptr<cJSON, Delete> root(cJSON_ParseWithLength(json.c_str(), json.size() + 1));
+  if (!cJSON_IsObject(root.get())) return false;
+  const cJSON* doc = root.get();
+  // Reject unknown / duplicate keys, including obsolete provider credentials.
+  const cJSON* item = nullptr;
+  cJSON_ArrayForEach(item, doc) {
+    bool known = false;
+    for (const char* name : {"wifi_ssid", "password", "open_network", "invalidate_network", "location_auto", "location_id", "location_name",
+                             "screen", "showtime", "interval_minutes", "start", "end"})
+      if (item->string && !strcmp(name, item->string)) known = true;
+    if (!known) return false;
+    for (const cJSON* prior = doc->child; prior != item; prior = prior->next)
+      if (!strcmp(prior->string, item->string)) return false;
+  }
+  AppConfig next = draft.config;
+  bool nextOpen = draft.openNetwork;
+  std::string password;
+  if (!value(doc, "wifi_ssid", next.wifiSsid) || !value(doc, "password", password) ||
+      !value(doc, "location_id", next.locationId) || !value(doc, "location_name", next.locationName) ||
+      !value(doc, "screen", next.epdType)) return false;
+  const cJSON* open = cJSON_GetObjectItemCaseSensitive(doc, "open_network");
+  if (open && !cJSON_IsBool(open)) return false;
+  const bool networkEdit = cJSON_HasObjectItem(doc, "wifi_ssid") || cJSON_HasObjectItem(doc, "password") || open;
+  if (networkEdit) {
+    if (open) nextOpen = cJSON_IsTrue(open);
+    else if (!password.empty()) nextOpen = false;
+    else if (next.wifiSsid != draft.config.wifiSsid)
+      nextOpen = next.wifiSsid == draft.savedConfig.wifiSsid && draft.savedConfig.wifiPassword.empty();
+    if (next.wifiSsid.empty() || next.wifiSsid.size() > 32) { error = "请选择 Wi-Fi，名称最多 32 字节"; return false; }
+    if (cJSON_IsTrue(open)) next.wifiPassword.clear();
+    else if (!password.empty()) next.wifiPassword = password;
+    else if (next.wifiSsid != draft.config.wifiSsid)
+      next.wifiPassword = next.wifiSsid == draft.savedConfig.wifiSsid ? draft.savedConfig.wifiPassword : "";
+    if (!next.wifiPassword.empty() && (next.wifiPassword.size() < 8 || next.wifiPassword.size() > 64)) {
+      error = "Wi-Fi 密码应为 8～64 字节"; return false;
+    }
+  }
+  const cJSON* automatic = cJSON_GetObjectItemCaseSensitive(doc, "location_auto");
+  if (automatic) {
+    if (!cJSON_IsBool(automatic)) return false;
+    next.locationAuto = cJSON_IsTrue(automatic);
+  }
+  const bool locationEdit = automatic || cJSON_HasObjectItem(doc, "location_id") || cJSON_HasObjectItem(doc, "location_name");
+  if (locationEdit) {
+    if (next.locationAuto && automatic) { next.locationId.clear(); next.locationName.clear(); }
+    if ((!next.locationAuto || !next.locationId.empty()) && !weather::validAreaId(next.locationId)) {
+      error = "请从搜索结果中选择天气地区"; return false;
+    }
+    if (next.locationName.size() > 96) return false;
+    next.city.clear(); next.legacyLocation = false;
+  }
+  int show = next.showTime, interval = next.sleepMinutes, start = next.startHour, end = next.endHour;
+  if (!number(doc, "showtime", show, 0, 1) || !number(doc, "interval_minutes", interval, 30, 240) ||
+      !number(doc, "start", start, 0, 23) || !number(doc, "end", end, 1, 24) || end <= start || interval % 30) {
+    error = "请检查更新频率和时段，结束时间必须晚于开始时间"; return false;
+  }
+  if (!config::modelForType(next.epdType, next.epdModel)) { error = "未知屏幕类型"; return false; }
+  next.showTime = show; next.sleepMinutes = interval; next.startHour = start; next.endHour = end;
+  const cJSON* invalidate = cJSON_GetObjectItemCaseSensitive(doc, "invalidate_network");
+  if (invalidate && !cJSON_IsBool(invalidate)) return false;
+  if (next.wifiSsid != draft.config.wifiSsid || next.wifiPassword != draft.config.wifiPassword || nextOpen != draft.openNetwork) {
+    draft.wifiReady = false; draft.weatherReady = false;
+    if (next.locationAuto) { next.locationId.clear(); next.locationName.clear(); }
+  }
+  if (cJSON_IsTrue(invalidate)) { draft.wifiReady = false; draft.weatherReady = false; }
+  if (locationEdit) draft.weatherReady = false;
+  if (!draft.weatherReady) draft.weather = WeatherData{};
+  draft.config = next; draft.openNetwork = nextOpen; ++draft.revision; error.clear(); return true;
+}
+bool canFinish(const Draft& draft) {
+  return draft.wifiReady && draft.weatherReady && weather::validAreaId(draft.config.locationId) && !draft.config.wifiSsid.empty();
+}
+bool commit(const char* dir, const Draft& draft, AppConfig& saved, std::string& error) {
+  if (!canFinish(draft)) { error = "请先验证 Wi-Fi 和天气"; return false; }
+  if (!config::save(dir, draft.config)) { error = "保存失败，请重试；原设置未被替换"; return false; }
+  saved = draft.config; error.clear(); return true;
+}
+} // namespace portal

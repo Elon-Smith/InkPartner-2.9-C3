@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.5,<5.6"
+  # Same version Arduino-ESP32 3.3.12 used to create the on-device filesystem.
+  joltwallet/littlefs: "==1.22.3"
+  espressif/qrcode: "==0.2.0"

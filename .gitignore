@@ -1,0 +1,13 @@
+/.build/
+/.dev-flow/
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/config.json
+/assets/fs/config.json
+*.secret.*
+__pycache__/
+/.pytest_cache/
+/tmp/
+*.py[cod]

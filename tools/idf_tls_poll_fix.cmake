@@ -1,0 +1,23 @@
+# IDF 5.5 async CONNECTING reuses fd_sets after select() cleared them on
+# timeout. Short cancellation polls would never observe a slow connection.
+# Compile a generated copy; never edit the installed SDK.
+idf_component_get_property(tls_target esp-tls COMPONENT_LIB)
+idf_component_get_property(tls_dir esp-tls COMPONENT_DIR)
+set(tls_source "${tls_dir}/esp_tls.c")
+file(READ "${tls_source}" tls_text)
+set(before "case ESP_TLS_CONNECTING:\n        if (cfg && cfg->non_block) {\n            ESP_LOGD")
+set(after "case ESP_TLS_CONNECTING:\n        if (cfg && cfg->non_block) {\n            FD_ZERO(&tls->rset);\n            FD_SET(tls->sockfd, &tls->rset);\n            tls->wset = tls->rset;\n            ESP_LOGD")
+string(REPLACE "\r\n" "\n" tls_text "${tls_text}")
+string(FIND "${tls_text}" "${before}" fix_position)
+if(fix_position EQUAL -1)
+    message(FATAL_ERROR "Review ESP-TLS async poll compatibility for this SDK before building")
+endif()
+string(REPLACE "${before}" "${after}" tls_fixed "${tls_text}")
+set(tls_generated "${CMAKE_BINARY_DIR}/button-compat/esp_tls.c")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/button-compat")
+file(WRITE "${tls_generated}" "${tls_fixed}")
+get_target_property(tls_sources ${tls_target} SOURCES)
+list(REMOVE_ITEM tls_sources "${tls_source}" "esp_tls.c")
+list(APPEND tls_sources "${tls_generated}")
+set_property(TARGET ${tls_target} PROPERTY SOURCES "${tls_sources}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tls_source}")
