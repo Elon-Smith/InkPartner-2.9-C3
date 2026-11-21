@@ -51,20 +51,29 @@ def diagnose(stage: str, output: str) -> str:
     return "烧录未完成。请查看下方原始错误，确认 USB 连接和串口；处理后可一键重试。"
 
 
-def command(port: str, baud: int, check_only: bool = False) -> list[str]:
-    if not re.fullmatch(r"COM[1-9][0-9]*", port) or baud not in (115200, 460800):
-        raise ValueError("串口或波特率无效")
+MODES = {
+    "ship": ("出货模式（推荐）：显示品牌页并休眠，用户按右侧 IO0 后进入配网",
+             "已清空旧设置并完整烧录，品牌页已显示，设备已进入出货休眠。可直接拔线装箱；"
+             "重新通电仍保持休眠，用户按一下右侧 IO0 后进入配网。"),
+    "test": ("测试模式：烧录后直接进入配网",
+             "已清空旧设置并完整烧录，启动和刷屏检查通过。请按屏幕提示重新配网。"),
+}
+
+
+def command(port: str, baud: int, check_only: bool = False, mode: str = "ship") -> list[str]:
+    if not re.fullmatch(r"COM[1-9][0-9]*", port) or baud not in (115200, 460800) or mode not in MODES:
+        raise ValueError("串口、波特率或烧录模式无效")
     pwsh = shutil.which("pwsh.exe")
     if not pwsh:
         raise RuntimeError("未找到 PowerShell 7（pwsh.exe），请安装后重新打开工具。")
     args = [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", str(ROOT / "tools/quick_flash_run.ps1"), "-Port", port, "-Baud", str(baud)]
+            "-File", str(ROOT / "tools/quick_flash_run.ps1"), "-Port", port, "-Baud", str(baud), "-Mode", mode]
     if check_only:
         args.append("-CheckOnly")
     return args
 
 
-def execute(args: list[str], log_path: Path, emit) -> None:
+def execute(args: list[str], log_path: Path, emit, mode: str = "ship") -> None:
     """Only an explicit success marker AND zero exit code mean success."""
     stage, success = "CHECK", False
     tail: deque[str] = deque(maxlen=160)
@@ -89,7 +98,7 @@ def execute(args: list[str], log_path: Path, emit) -> None:
                 code = proc.wait()
                 log.write(f"\nExit code: {code}\n")
         if code == 0 and success:
-            emit("done", (True, "已清空旧设置并完整烧录，启动和刷屏检查通过。请按屏幕提示重新配网。"))
+            emit("done", (True, MODES[mode][1]))
         else:
             emit("done", (False, diagnose(stage, "\n".join(tail)) + f"\n进程退出码：{code}；完整日志已保存在本机。"))
     except Exception as exc:
@@ -111,8 +120,8 @@ class FlashApp:
         self.port_signature = None
         self.started = 0.0
         window.title("InkPartner 2.9 · 快捷烧录")
-        window.geometry("900x760")
-        window.minsize(780, 680)
+        window.geometry("900x820")
+        window.minsize(780, 740)
         window.configure(bg="#f3f5f8")
         window.protocol("WM_DELETE_WINDOW", self.close)
         window.option_add("*Font", ("Microsoft YaHei UI", 10))
@@ -149,6 +158,17 @@ class FlashApp:
         self.baud.set("460800")
         self.baud.pack(side="left")
         ttk.Label(options, text="传输不稳定时选择 115200", foreground="#687587").pack(side="left", padx=12)
+        # Shipping is the default: a forgotten choice must never ship a board awake.
+        self.mode = tk.StringVar(value="ship")
+        modes = ttk.Frame(body)
+        modes.pack(fill="x", pady=(6, 0))
+        ttk.Label(modes, text="烧录模式").pack(side="left", anchor="n", padx=(0, 12))
+        choices = ttk.Frame(modes)
+        choices.pack(side="left", fill="x")
+        self.mode_buttons = [ttk.Radiobutton(choices, text=label, value=key, variable=self.mode)
+                             for key, (label, _) in MODES.items()]
+        for button in self.mode_buttons:
+            button.pack(anchor="w")
         self.hint = ttk.Label(body, text="", foreground="#687587", wraplength=720)
         self.hint.pack(anchor="w", pady=(5, 12))
         self.start_button = ttk.Button(body, text="一键清空并烧录", style="Primary.TButton", command=self.start)
@@ -167,7 +187,7 @@ class FlashApp:
         self.log = ScrolledText(body, height=10, wrap="word", bg="#17212e", fg="#d9e5f3",
                                 font=("Consolas", 10), relief="flat", padx=12, pady=10, state="disabled")
         self.log.pack(fill="both", expand=True)
-        ttk.Label(body, text="每次烧录都会删除旧 Wi-Fi 设置、配置和资源，完成后需要重新配网。",
+        ttk.Label(body, text="每次烧录都会删除旧 Wi-Fi 设置和配置。出货模式完成后屏幕停在品牌页并休眠，按 IO0 才进入配网。",
                   foreground="#687587").pack(anchor="w", pady=(12, 0))
         self.refresh_ports()
         window.after(100, self.poll)
@@ -216,7 +236,8 @@ class FlashApp:
             self.reason.configure(text="尚未选择串口，或设备已拔出。请连接设备并从列表选择目标串口。")
             return
         try:
-            args = command(self.port_map[chosen].device, int(self.baud.get()))
+            mode = self.mode.get()
+            args = command(self.port_map[chosen].device, int(self.baud.get()), mode=mode)
             self.log_path = ROOT / "build/quick-flash-logs" / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".log")
         except Exception as exc:
             self.status.configure(text="无法开始", foreground="#a14b20")
@@ -225,6 +246,8 @@ class FlashApp:
         self.busy, self.started = True, time.monotonic()
         self.port.configure(state="disabled")
         self.baud.configure(state="disabled")
+        for button in self.mode_buttons:
+            button.configure(state="disabled")
         self.refresh_button.configure(state="disabled")
         self.start_button.configure(state="disabled", text="正在处理，请稍候…")
         self.status.configure(text=STAGES["CHECK"], foreground="#176b59")
@@ -232,10 +255,10 @@ class FlashApp:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        self.append(f"目标：{chosen} | {self.baud.get()} baud\n日志：{self.log_path}")
+        self.append(f"目标：{chosen} | {self.baud.get()} baud | {MODES[mode][0]}\n日志：{self.log_path}")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
-        threading.Thread(target=execute, args=(args, self.log_path, lambda kind, data: self.events.put((kind, data))), daemon=True).start()
+        threading.Thread(target=execute, args=(args, self.log_path, lambda kind, data: self.events.put((kind, data)), mode), daemon=True).start()
 
     def append(self, text):
         self.log.configure(state="normal")
@@ -266,6 +289,8 @@ class FlashApp:
                 self.start_button.configure(state="normal", text="再次清空并烧录" if ok else "一键重试")
                 self.port.configure(state="readonly")
                 self.baud.configure(state="readonly")
+                for button in self.mode_buttons:
+                    button.configure(state="normal")
                 self.refresh_button.configure(state="normal")
         self.window.after(100, self.poll)
 

@@ -47,7 +47,7 @@ Pinout and panel differences: [docs/HARDWARE.md](docs/HARDWARE.md). Pins can be 
 ./tools/prepare_quick_flash.ps1
 ```
 
-> One-click flashing **erases the whole 4 MB flash**. Saved Wi-Fi and settings are removed, so the device needs setting up again afterwards.
+> One-click flashing **erases the whole 4 MB flash**, removing saved Wi-Fi and settings. Two modes: **ship** (default) shows the brand page and sleeps until the right-hand IO0 key is pressed, then opens setup; **test** goes straight into setup. See [docs/BUILD.md](docs/BUILD.md).
 
 **Updating an existing device (keeps settings)**: writes only the bootloader, partition table and application.
 

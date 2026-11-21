@@ -30,7 +30,7 @@ ESP32-C3 墨水屏天气时钟。设备通过 Wi-Fi 获取中国天气网免密�
 | `components/uzlib/` | gzip 解压（第三方，Zlib 许可） |
 | `assets/fs/` | LittleFS 资源（字体、天气图标），只用于新板首装 |
 | `tests/host/`、`tests/golden/` | 主机测试与原固件黄金数据 |
-| `tools/` | `build.ps1`、`flash.ps1`、`host_tests.ps1`、`idf.ps1`；`quick_flash.py` / `quick_flash_run.ps1` 为 Windows 可视化升级工具，根目录 `一键烧录.cmd` 启动 |
+| `tools/` | `build.ps1`、`flash.ps1`、`host_tests.ps1`、`idf.ps1`；`prepare_quick_flash.ps1` / `flash_package.py` 生成固定烧录包；`quick_flash.py` / `quick_flash_run.ps1` 为 Windows 整片重装工具（出货 / 测试两种模式），根目录 `一键烧录.cmd` 启动 |
 | `main/factory/`、`assets/factory/`、`tools/artwork/` | 固件出厂标签/IO0 首次启用、已确认素材与校验数据生成器 |
 
 ## 运行行为
@@ -51,11 +51,11 @@ ESP32-C3 墨水屏天气时钟。设备通过 Wi-Fi 获取中国天气网免密�
 
 ## 配置与数据保留
 
-- **出厂标签与首次启用**（2026-11-17）：资源镜像中的 `factory.pending` 在正常配网前触发资源校验、品牌页全刷和关屏；同步将标志重命名为 `factory.sleeping` 后进入仅 GPIO0 唤醒的深睡；首次启用前重新供电或 EN 复位仍等待，只有右侧 IO0 按键事件通过资源复核并删除标志后才进入配网。已有资源没有此标志时，日常行为不变。标志第二行记录写入它的包版本，固件只校验格式（r3 起），因此库存未启用板做正常应用更新后仍等待并接受 IO0，不会因版本号不同卡在标签页。Windows 量产烧录软件及安装包已按用户要求移除，固件功能和已确认画面保留。
+- **出厂标签与首次启用**（2026-11-17）：资源镜像中的 `factory.pending` 在正常配网前触发资源校验、品牌页全刷和关屏；同步将标志重命名为 `factory.sleeping` 后进入仅 GPIO0 唤醒的深睡；首次启用前重新供电或 EN 复位仍等待，只有右侧 IO0 按键事件通过资源复核并删除标志后才进入配网。已有资源没有此标志时，日常行为不变。标志第二行记录写入它的包版本，固件只校验格式（r3 起），因此库存未启用板做正常应用更新后仍等待并接受 IO0，不会因版本号不同卡在标签页。Windows 量产烧录软件及安装包已按用户要求移除；2026-11-21 起由快捷烧录的“出货模式”（默认）写入 `factory.pending`，用于样机测试后重新烧录出货，固件本身未改。
 
 - 配置保存在 LittleFS 分区（标签 `spiffs`，0x1C0000，2304 KB）的 `/config.json`，写入版本为 v4，保留原备份流程（`config.tmp` → `config.bak` → `config.json`）。可读取 v1–v3 的 Wi-Fi、显示及更新设置；旧地区编号通过新源验证后迁移，城市名称只在搜索结果唯一时迁移，否则要求用户确认。v4 不保存和风 Host/Key/坐标。
 - 分区表与 Arduino 版逐字节相同。应用更新只写 0x0 / 0x8000 / 0x10000，不写 NVS 和 LittleFS。
-- Windows 快捷烧录工具使用预先生成的固定包，日常点击不编译。按用户 2026-11-19 最新要求，每次整片清空 4 MB Flash，再写入完整四段程序与资源，删除旧 Wi-Fi 配置、NVS 和出厂标志，直接进入配网。此前自动保留资源/配置的模式已取消；`flash.ps1` 命令行三段升级仍保留配置。写入后检查启动与刷屏回执（`IP29_READY/1 display`），流程见 [BUILD.md](BUILD.md)。
+- Windows 快捷烧录工具使用预先生成的固定包，日常点击不编译。按用户 2026-11-19 要求，每次整片清空 4 MB Flash，再写入完整四段程序与资源，删除旧 Wi-Fi 配置、NVS 和出厂标志。2026-11-21 起分两种模式：**出货**（默认）写入带 `factory.pending` 的资源镜像，设备显示品牌页后进入仅 IO0 唤醒的深睡，以固件 `SLEEP_ARMED` 回执判定成功；**测试**写入无标志镜像，直接进入配网，以 `IP29_READY/1 display` 判定成功。此前自动保留资源/配置的模式已取消；`flash.ps1` 命令行三段升级仍保留配置。流程见 [BUILD.md](BUILD.md)。
 - Wi-Fi 驱动不在 NVS 保存凭据；NVS 只存 PHY 校准和上次接入点提示（`weather-net/ap`）。固件从不擦除 NVS 或格式化 LittleFS。
 - 设备配置、凭据和生成的固件不得提交到仓库。
 

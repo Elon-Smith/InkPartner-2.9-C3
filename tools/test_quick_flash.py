@@ -63,34 +63,40 @@ class FlashTests(unittest.TestCase):
         for port, baud in [("COM1; exit", 460800), ("COM0", 460800), ("COM8", 999)]:
             with self.assertRaises(ValueError):
                 qf.command(port, baud)
+        with self.assertRaises(ValueError):
+            qf.command("COM8", 460800, mode="ship; exit")
         with patch.object(qf.shutil, "which", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "PowerShell 7"):
                 qf.command("COM8", 460800)
 
     def test_full_reinstall_erases_first_and_always_writes_four_images(self):
         from flash_device import rewrite_flash
-        from flash_package import load_package, IMAGES
+        from flash_package import load_package, images, RESOURCES
         from types import SimpleNamespace
         import hashlib
         folder, _ = load_package()
-        # Arbitrary previous data/layout: the workflow must not read or gate on it.
-        memory = bytearray(b"\x37" * 0x400000)
-        events = []
-        def erase(esp, args):
-            events.append('erase')
-            memory[:] = b"\xff" * len(memory)
-        def write(esp, args):
-            events.append('write')
-            self.assertEqual([a for a, f in args.addr_filename], [a for a, _ in IMAGES.values()])
-            self.assertEqual(memory, b"\xff" * len(memory))
-            for address, file in args.addr_filename:
-                data = file.read()
-                memory[address:address + len(data)] = data
-        esp = SimpleNamespace(flash_md5sum=lambda a,n: hashlib.md5(memory[a:a+n]).hexdigest())
-        rewrite_flash(SimpleNamespace(erase_flash=erase, write_flash=write), esp, folder)
-        self.assertEqual(events, ['erase', 'write'])
-        self.assertEqual(memory[0x9000:0x10000], b"\xff" * 0x7000)
-        self.assertEqual(memory[0x1c0000:], (folder / 'resources.bin').read_bytes())
+        for mode in ('ship', 'test'):
+            with self.subTest(mode=mode):
+                # Arbitrary previous data/layout: the workflow must not read or gate on it.
+                memory = bytearray(b"\x37" * 0x400000)
+                events = []
+                def erase(esp, args):
+                    events.append('erase')
+                    memory[:] = b"\xff" * len(memory)
+                def write(esp, args):
+                    events.append('write')
+                    self.assertEqual([a for a, f in args.addr_filename], [a for a, _ in images(mode).values()])
+                    self.assertEqual(memory, b"\xff" * len(memory))
+                    for address, file in args.addr_filename:
+                        data = file.read()
+                        memory[address:address + len(data)] = data
+                esp = SimpleNamespace(flash_md5sum=lambda a,n: hashlib.md5(memory[a:a+n]).hexdigest())
+                rewrite_flash(SimpleNamespace(erase_flash=erase, write_flash=write), esp, folder, mode)
+                self.assertEqual(events, ['erase', 'write'])
+                self.assertEqual(memory[0x9000:0x10000], b"\xff" * 0x7000)
+                self.assertEqual(memory[0x1c0000:], (folder / RESOURCES[mode]).read_bytes())
+        with self.assertRaises(ValueError):
+            rewrite_flash(SimpleNamespace(), SimpleNamespace(), folder, 'other')
 
     def test_erase_or_image_failure_stops_before_writing(self):
         from flash_device import rewrite_flash
@@ -101,17 +107,17 @@ class FlashTests(unittest.TestCase):
         esp = Mock()
         esp.flash_md5sum.return_value = 'wrong'
         with self.assertRaisesRegex(RuntimeError, '整片擦除校验失败'):
-            rewrite_flash(api, esp, folder)
+            rewrite_flash(api, esp, folder, 'ship')
         api.write_flash.assert_not_called()
         api.reset_mock()
         api.erase_flash.side_effect = RuntimeError('erase failed')
         with self.assertRaisesRegex(RuntimeError, 'erase failed'):
-            rewrite_flash(api, esp, folder)
+            rewrite_flash(api, esp, folder, 'ship')
         api.write_flash.assert_not_called()
         api.reset_mock(side_effect=True)
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):
-                rewrite_flash(api, esp, Path(directory))
+                rewrite_flash(api, esp, Path(directory), 'ship')
         api.erase_flash.assert_not_called()
 
     def test_boot_requires_positive_receipt_and_rejects_faults(self):
@@ -124,6 +130,58 @@ class FlashTests(unittest.TestCase):
         for text in ("LittleFS mount failed", "safe sleep", "Guru Meditation", "IP29_READY/1 display\nsafe sleep"):
             with self.assertRaises(RuntimeError):
                 boot_status(text)
+
+    def test_shipping_boot_requires_full_factory_sequence(self):
+        from flash_device import boot_status
+        event = lambda name, detail='x': 'IP29_FACTORY/1 {"event":"%s","detail":"%s","mac":"[redacted]"}\n' % (name, detail)
+        armed = event('BEGIN') + event('RESOURCES_OK') + event('DISPLAY_OK') + event('SLEEP_ARMED')
+        self.assertEqual(boot_status(armed, 'ship'), 'shipping-sleep')
+        # Partial progress is not success: the label refresh or the marker arm may still fail.
+        self.assertIsNone(boot_status(event('BEGIN') + event('RESOURCES_OK') + event('DISPLAY_OK'), 'ship'))
+        self.assertIsNone(boot_status('ESP-ROM:esp32c3', 'ship'))
+        for text in (armed + event('FAIL', 'marker-arm'), event('FAIL', 'font12'),
+                     event('FAIL', 'panel-refresh-or-poweroff'), event('WAITING'),
+                     'IP29_READY/1 display', armed + 'Guru Meditation'):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                boot_status(text, 'ship')
+        # A shipping receipt never satisfies the test mode, and vice versa.
+        self.assertIsNone(boot_status(armed, 'test'))
+
+    def test_shipping_marker_matches_firmware_rule(self):
+        import flash_package as fp
+        folder, _ = fp.load_package()
+        marker = (folder / fp.MARKER).read_bytes()
+        self.assertEqual(marker, fp.firmware_marker())
+        self.assertTrue(marker.startswith(b'INKPARTNER_FACTORY_V1\n'))
+        for bad in (b'', b'INKPARTNER_FACTORY_V1\n\n', b'INKPARTNER_FACTORY_V1\nab c\n',
+                    b'INKPARTNER_FACTORY_V1\nabc', b'INKPARTNER_FACTORY_V1\n' + b'a' * 65 + b'\n'):
+            self.assertFalse(fp.marker_valid(bad), bad)
+        self.assertTrue(fp.marker_valid(b'INKPARTNER_FACTORY_V1\n' + b'a' * 64 + b'\n'))
+        fp.check_resource_table(folder / 'assets')
+
+    def test_only_shipping_image_carries_marker(self):
+        from flash_package import load_package, MARKER
+        folder, _ = load_package()
+        check = lambda image, *marker: subprocess.run(
+            [str(folder / 'fscheck.exe'), 'check', str(folder / image), str(folder / 'assets'), *marker], capture_output=True)
+        marker = str(folder / MARKER)
+        self.assertEqual(check('resources-ship.bin', marker).returncode, 0)
+        self.assertNotEqual(check('resources-ship.bin').returncode, 0)   # marker present -> not a test image
+        self.assertEqual(check('resources.bin').returncode, 0)
+        self.assertNotEqual(check('resources.bin', marker).returncode, 0)  # test image has no marker
+        with tempfile.TemporaryDirectory() as directory:
+            other = Path(directory) / 'other'
+            other.write_bytes(b'INKPARTNER_FACTORY_V1\nsomething-else\n')
+            self.assertNotEqual(check('resources-ship.bin', str(other)).returncode, 0)
+
+    def test_gui_defaults_to_shipping_and_passes_mode(self):
+        with patch.object(qf.shutil, "which", return_value="pwsh.exe"):
+            self.assertEqual(qf.command("COM8", 460800)[-2:], ["-Mode", "ship"])
+            self.assertEqual(qf.command("COM8", 460800, mode="test")[-2:], ["-Mode", "test"])
+        events, _ = self.run_child("print('INK29_RESULT:FLASH_OK')")
+        self.assertIn("IO0", events[-1][1][1])
+        source = (qf.ROOT / 'tools/quick_flash.py').read_text(encoding='utf-8')
+        self.assertIn('tk.StringVar(value="ship")', source)
 
     def test_package_and_resource_image(self):
         from flash_package import load_package

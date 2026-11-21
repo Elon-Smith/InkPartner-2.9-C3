@@ -2,6 +2,8 @@
 param(
   [Parameter(Mandatory = $true)][ValidatePattern('^COM[1-9][0-9]*$')][string]$Port,
   [ValidateSet(115200, 460800)][int]$Baud = 460800,
+  # ship: brand page + IO0-only sleep (default); test: straight into setup.
+  [ValidateSet('ship', 'test')][string]$Mode = 'ship',
   [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -12,7 +14,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUNBUFFERED = '1'
 try {
   . "$PSScriptRoot/idf.ps1"
-  $workerArgs = @("$PSScriptRoot/flash_device.py", '--port', $Port, '--baud', "$Baud")
+  $workerArgs = @("$PSScriptRoot/flash_device.py", '--port', $Port, '--baud', "$Baud", '--mode', $Mode)
   if ($CheckOnly) { $workerArgs += '--check-only' }
   & python @workerArgs
   exit $LASTEXITCODE
