@@ -38,6 +38,12 @@ CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 # GPIO0 must keep its pull-up even when waiting for button release (HIGH).
 # CONFIG_ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS is not set
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+# Setup portal socket budget (checked in portal.cpp): httpd 7 sessions + 3
+# internal, captive DNS 1, and the device's own HTTPS request 1. The IDF
+# default of 10 left nothing for HTTPS once a phone (typically Android:
+# WebView keep-alive plus system connectivity probes) held all 7 sessions, so
+# automatic location failed after Wi-Fi had connected.
+CONFIG_LWIP_MAX_SOCKETS=16
 
 # LittleFS geometry identical to Arduino-ESP32 3.3.12 (joltwallet/littlefs 1.22.3).
 CONFIG_LITTLEFS_MAX_PARTITIONS=3

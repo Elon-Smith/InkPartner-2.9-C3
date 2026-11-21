@@ -11,7 +11,7 @@ struct httpd_req_t {
  void* user_ctx=nullptr;const char* uri=nullptr;httpd_method_t method=HTTP_GET;
  size_t content_len=0;std::string input,response,status;size_t read=0;
 };
-struct httpd_config_t {int max_uri_handlers=0,stack_size=0,recv_wait_timeout=0,send_wait_timeout=0;bool lru_purge_enable=false;};
+struct httpd_config_t {int max_open_sockets=7,max_uri_handlers=0,stack_size=0,recv_wait_timeout=0,send_wait_timeout=0;bool lru_purge_enable=false;};
 #define HTTPD_DEFAULT_CONFIG() httpd_config_t{}
 struct httpd_uri_t {const char* uri;httpd_method_t method;esp_err_t(*handler)(httpd_req_t*);void* user_ctx;};
 int httpd_start(httpd_handle_t*,const httpd_config_t*);

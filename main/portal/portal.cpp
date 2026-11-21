@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include "board/retained.h"
 #include "net/wifi.h"
 #include "net/time_sync.h"
@@ -19,6 +20,12 @@ extern const char index_html_end[] asm("_binary_index_html_end");
 namespace portal {
 namespace {
 const char* TAG = "portal";
+// Sockets in use while the portal runs: httpd sessions plus its 3 internal
+// sockets (listen, control, temporary control sender for LRU purge), the
+// captive DNS socket, and one outbound HTTPS client (DNS and SNTP use raw PCBs).
+constexpr int kHttpSessions = 7;
+static_assert(CONFIG_LWIP_MAX_SOCKETS >= kHttpSessions + 3 + 1 + 1,
+              "CONFIG_LWIP_MAX_SOCKETS leaves no socket for HTTPS during setup");
 struct Delete { void operator()(cJSON* p) const { cJSON_Delete(p); } };
 using Json = std::unique_ptr<cJSON, Delete>;
 enum class Work { None, Scan, Connect, Location, Search };
@@ -299,6 +306,10 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
   CaptiveDns dns;
   if (dns.Start() != ESP_OK) ESP_LOGW(TAG, "captive DNS unavailable; manual URL remains available");
   httpd_config_t options = HTTPD_DEFAULT_CONFIG();
+  // Phones may keep every session open (keep-alive, OS connectivity probes
+  // redirected by the captive DNS). The device's own HTTPS location/weather
+  // request must still find a free socket, or it fails after Wi-Fi connects.
+  options.max_open_sockets = kHttpSessions;
   options.max_uri_handlers = 16; options.stack_size = 8192; options.recv_wait_timeout = 2;
   options.send_wait_timeout = 2; options.lru_purge_enable = true;
   httpd_handle_t server = nullptr;
