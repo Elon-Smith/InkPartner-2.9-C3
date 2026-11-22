@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "board/battery.h"
+#include "board/battery_level.h"
 #include "board/board.h"
 #include "board/button.h"
 #include "board/power.h"
@@ -440,13 +442,44 @@ void showPortalScreen() {
   showFrame(setupModel, false);
 }
 
+// Cell voltage, read at most once per wake and before Wi-Fi starts where
+// possible (the radio's load lowers the cell reading).
+battery::Reading supply;
+bool supplySampled = false;
+void sampleSupply() {
+  if (supplySampled) return;
+  supply = battery::sample();
+  supplySampled = true;
+}
+// "3987", or the verdict when there is no voltage ("clipped", "error").
+const char* supplyMillivolts(char (&text)[8]) {
+  if (!supply.millivolts) return battery::verdict(supply);
+  snprintf(text, sizeof(text), "%u", unsigned(supply.millivolts));
+  return text;
+}
+
 void showWeather(const AppConfig& cfg, const WeatherData& weather) {
-  if (cfg.showTime == 1 && clockTrusted()) {
+  const bool withClock = cfg.showTime == 1 && clockTrusted();
+  if (withClock) {
     drawnClock = displayTime(timesync::now());
     char digits[4]; clockDigits(drawnClock, digits);
     ui::drawWeatherWithClock(canvas, weather, digits);
   } else ui::drawWeatherOnly(canvas, weather);
-  showFrame(cfg.epdModel, cfg.showTime == 1 && clockTrusted());
+  // Bars from the measured voltage, on USB too (no USB sense: the divider then
+  // shows the charger's voltage). A reading that is not a cell voltage (ADC
+  // error, clipped divider) draws no icon.
+  sampleSupply();
+  char bars[8] = "none", mv[8];
+  if (supply.valid) {
+    const uint8_t n = battery::bars(supply.millivolts, st().batteryShown);
+    st().batteryShown = static_cast<uint8_t>(n + 1);
+    ui::drawBatteryIcon(canvas, n);
+    snprintf(bars, sizeof(bars), "%u", unsigned(n));
+  }
+  // Machine-readable for bench checks; no identifiers.
+  printf("IP29_POWER/1 mv=%s bars=%s\n", supplyMillivolts(mv), bars);
+  fflush(stdout);
+  showFrame(cfg.epdModel, withClock);
 }
 bool fitsNews(void* context, const std::string& text) {
   const auto& cfg = *static_cast<const AppConfig*>(context);
@@ -521,6 +554,7 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     sleepFor(wait ? (wait > 3600 ? 3600 : wait) : 60);
   }
 
+  if (!alreadyConnected) sampleSupply();
   ESP_LOGI(TAG, "Wi-Fi connect (SSID %u bytes)", unsigned(cfg.wifiSsid.size()));
   const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
       wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
@@ -632,6 +666,7 @@ extern "C" void app_main() {
   esp_log_level_set(TAG, ESP_LOG_INFO);
 #endif
   detectedModel = -1;
+  supplySampled = false;
   power::begin();
   timesync::applyTimezone();
   const power::Wake wake = power::wakeReason();
@@ -651,6 +686,16 @@ extern "C" void app_main() {
   const bool wasDormant = s.offline.mode == offline::Mode::ButtonSleep;
   const bool manualRecovery = wasDormant && event == button::Event::Short && !s.setupRequired;
   const bool manualUpdate = event == button::Event::Short;
+
+  // Every cold boot (power-on, reset, the boot after flashing) checks the
+  // battery divider once, so the production flasher can reject a board whose
+  // ADC reads clipped or nothing. Deep-sleep wakes skip it.
+  if (wake != power::Wake::DeepSleep) {
+    sampleSupply();
+    char mv[8];
+    printf("IP29_BATTERY/1 status=%s mv=%s\n", battery::verdict(supply), supplyMillivolts(mv));
+    fflush(stdout);
+  }
 
   // A release wake only rearms the input. Preserve the original timer's
   // absolute deadline; simultaneous timer/GPIO wakes still run due work.

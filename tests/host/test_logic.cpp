@@ -5,6 +5,7 @@
 #include <string>
 
 #include "check.h"
+#include "board/battery_level.h"
 #include "config/app_config.h"
 #include "config/validate.h"
 #include "net/http_date.h"
@@ -223,4 +224,24 @@ TEST(backoff_policies) {
     backoff::recordNetworkFailure(r, true, now);
     CHECK(r.dueUnix == now + expected);
   }
+}
+
+// Bars: 0% at the InkScreen42 V1.5 DC-DC minimum (3000 mV), 20% per bar on
+// its open-circuit curve, 20 mV hysteresis against the bars shown last time.
+TEST(battery_bars_follow_dcdc_floor_and_hysteresis) {
+  using battery::bars;
+  const int fresh[][2] = {{2600, 0}, {3000, 0}, {3001, 1}, {3741, 1}, {3742, 2}, {3793, 2}, {3794, 3},
+                          {3884, 3}, {3885, 4}, {4008, 4}, {4009, 5}, {4200, 5}};
+  for (const auto& c : fresh) CHECK(bars(static_cast<uint16_t>(c[0]), 0) == c[1]);
+  // `shown` is bars + 1. Within 20 mV of a floor the previous bars stay.
+  CHECK(bars(3870, 5) == 4);
+  CHECK(bars(3864, 5) == 3);
+  CHECK(bars(3900, 4) == 3);
+  CHECK(bars(3905, 4) == 4);
+  CHECK(bars(3010, 1) == 0);
+  CHECK(bars(4150, 1) == 5);  // after charging the jump is immediate
+  CHECK(bars(3500, 6) == 1);  // 5 bars shown, deep drop
+  CHECK(bars(3900, 99) == 4); // corrupt history: plain table
+  CHECK(battery::plausible(2500) && battery::plausible(4500));
+  CHECK(!battery::plausible(2499) && !battery::plausible(4501) && !battery::plausible(-1));
 }

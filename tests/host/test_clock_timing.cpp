@@ -3,6 +3,7 @@
 // 09:45:51 drew "09:45"; the refresh ended after 09:46:00 and the panel kept
 // "09:45" for the whole of 09:46 because the next wake was 09:47:01.
 #include "check.h"
+#include "board/battery.h"
 #include "board/button.h"
 #include "board/power.h"
 #include "board/retained.h"
@@ -124,7 +125,9 @@ void drawPortalEnded(epd::Canvas&) {}
 void drawSleeping(epd::Canvas&) {}
 void drawReconnecting(epd::Canvas&, bool) {}
 void drawConnectedWeatherFailed(epd::Canvas&) {}
+void drawBatteryIcon(epd::Canvas&, uint8_t) {}
 }
+namespace battery { Reading sample() { return {true, 3900, false}; } }
 int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t*) { return 0; }
 int esp_littlefs_info(const char*, size_t* t, size_t* u) { *t = *u = 0; return 0; }
 int64_t esp_timer_get_time() { return static_cast<int64_t>(tfake::now) * 1000000; }

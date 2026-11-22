@@ -129,6 +129,37 @@ void drawWeatherOnly(Canvas& c, const WeatherData& w) {
   c.invert(0, 128, 0, 113);
 }
 
+namespace {
+
+// Canvas pixels: x along the 128 px edge (screen rows), y along the 296 px
+// edge (screen columns). 0 = black.
+void paint(Canvas& c, int x, int y, int xLen, int yLen, bool black) {
+  for (int py = y; py < y + yLen; ++py)
+    for (int px = x; px < x + xLen; ++px) {
+      if (px < 0 || px >= epd::kWidth || py < 0 || py >= epd::kHeight) continue;
+      uint8_t& byte = c.buffer()[py * 16 + px / 8];
+      const uint8_t bit = static_cast<uint8_t>(0x80 >> (px % 8));
+      byte = black ? static_cast<uint8_t>(byte & ~bit) : static_cast<uint8_t>(byte | bit);
+    }
+}
+
+}  // namespace
+
+void drawBatteryIcon(Canvas& c, uint8_t bars) {
+  constexpr int kBodyW = 28, kTipW = 2, kTipH = 6;
+  constexpr int top = kBatteryIconTop, left = kBatteryIconRight - kBatteryIconWidth + 1;
+  paint(c, top, left, kBatteryIconHeight, kBatteryIconWidth, false);
+  // 1 px outline with its four corner pixels left white (rounded look).
+  paint(c, top, left, kBatteryIconHeight, kBodyW, true);
+  paint(c, top + 1, left + 1, kBatteryIconHeight - 2, kBodyW - 2, false);
+  for (int dx : {0, kBatteryIconHeight - 1})
+    for (int dy : {0, kBodyW - 1}) paint(c, top + dx, left + dy, 1, 1, false);
+  paint(c, top + (kBatteryIconHeight - kTipH) / 2, left + kBodyW, kTipH, kTipW, true);
+  // Five 4x8 bars with 1 px gaps, filled from the left, 1 px inside the outline.
+  if (bars > 5) bars = 5;
+  for (int i = 0; i < bars; ++i) paint(c, top + 2, left + 2 + i * 5, 8, 4, true);
+}
+
 void drawWeatherFailed(Canvas& c) {
   notice(c, 16, "天气暂时获取失败", 50, "检查网络连接或按左侧EN键重试");
 }

@@ -22,6 +22,14 @@ void drawWeatherWithClock(epd::Canvas& canvas, const WeatherData& weather, const
 // showTime=0: weather-only layout.
 void drawWeatherOnly(epd::Canvas& canvas, const WeatherData& weather);
 
+// Battery icon, drawn after either weather layout: 30x12, flush with the
+// top-right corner (rows 0..11, columns 266..295; the case window shows the
+// whole panel). It stays clear of the date line and, without the clock, of the
+// "today" temperature and conditions lines. 0..5 bars.
+constexpr int kBatteryIconWidth = 30, kBatteryIconHeight = 12;
+constexpr int kBatteryIconTop = 0, kBatteryIconRight = epd::kHeight - 1;
+void drawBatteryIcon(epd::Canvas& canvas, uint8_t bars);
+
 void drawWeatherFailed(epd::Canvas& canvas);
 void drawWifiFailed(epd::Canvas& canvas);
 // Access point instructions; chipId as derived from the eFuse MAC.

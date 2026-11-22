@@ -120,24 +120,49 @@ class FlashTests(unittest.TestCase):
                 rewrite_flash(api, esp, Path(directory), 'ship')
         api.erase_flash.assert_not_called()
 
+    BATTERY_OK = "IP29_BATTERY/1 status=ok mv=3987\n"
+
     def test_boot_requires_positive_receipt_and_rejects_faults(self):
         from flash_device import boot_status
         self.assertIsNone(boot_status("Hash of data verified."))
         self.assertIsNone(boot_status("ESP-ROM:esp32c3"))
-        self.assertEqual(boot_status("IP29_READY/1 display"), "display")
+        self.assertIsNone(boot_status(self.BATTERY_OK))
+        self.assertEqual(boot_status(self.BATTERY_OK + "IP29_READY/1 display"), "display")
         with self.assertRaises(RuntimeError):
             boot_status('IP29_FACTORY/1 {"event":"WAITING"}')
         for text in ("LittleFS mount failed", "safe sleep", "Guru Meditation", "IP29_READY/1 display\nsafe sleep"):
             with self.assertRaises(RuntimeError):
                 boot_status(text)
 
+    def test_boot_requires_valid_battery_adc(self):
+        from flash_device import battery_mv, boot_status
+        self.assertEqual(battery_mv(self.BATTERY_OK), 3987)
+        self.assertIsNone(battery_mv("ESP-ROM:esp32c3"))
+        # Screen works but the divider check failed or never printed: not a pass.
+        for battery in ("IP29_BATTERY/1 status=clipped mv=clipped\n",  # open R15: pin above range
+                        "IP29_BATTERY/1 status=error mv=error\n",
+                        "IP29_BATTERY/1 status=range mv=5100\n", ""):
+            for mode, receipt in (("test", "IP29_READY/1 display"), ("ship", self.ARMED)):
+                with self.subTest(battery=battery, mode=mode), self.assertRaisesRegex(RuntimeError, '电池 ADC'):
+                    boot_status(battery + receipt, mode)
+        # A bad divider fails at once, without waiting for the display receipt.
+        with self.assertRaisesRegex(RuntimeError, 'R12/R15'):
+            boot_status("IP29_BATTERY/1 status=clipped mv=clipped\n", 'ship')
+
+    @staticmethod
+    def factory_event(name, detail='x'):
+        return 'IP29_FACTORY/1 {"event":"%s","detail":"%s","mac":"[redacted]"}\n' % (name, detail)
+
+    ARMED = ''.join('IP29_FACTORY/1 {"event":"%s","detail":"x","mac":"[redacted]"}\n' % name
+                    for name in ('BEGIN', 'RESOURCES_OK', 'DISPLAY_OK', 'SLEEP_ARMED'))
+
     def test_shipping_boot_requires_full_factory_sequence(self):
         from flash_device import boot_status
-        event = lambda name, detail='x': 'IP29_FACTORY/1 {"event":"%s","detail":"%s","mac":"[redacted]"}\n' % (name, detail)
-        armed = event('BEGIN') + event('RESOURCES_OK') + event('DISPLAY_OK') + event('SLEEP_ARMED')
+        event = self.factory_event
+        armed = self.BATTERY_OK + self.ARMED
         self.assertEqual(boot_status(armed, 'ship'), 'shipping-sleep')
         # Partial progress is not success: the label refresh or the marker arm may still fail.
-        self.assertIsNone(boot_status(event('BEGIN') + event('RESOURCES_OK') + event('DISPLAY_OK'), 'ship'))
+        self.assertIsNone(boot_status(self.BATTERY_OK + event('BEGIN') + event('RESOURCES_OK') + event('DISPLAY_OK'), 'ship'))
         self.assertIsNone(boot_status('ESP-ROM:esp32c3', 'ship'))
         for text in (armed + event('FAIL', 'marker-arm'), event('FAIL', 'font12'),
                      event('FAIL', 'panel-refresh-or-poweroff'), event('WAITING'),

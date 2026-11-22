@@ -2,6 +2,7 @@ idf_component_register(
   SRCS
     "app_main.cpp"
     "board/power.cpp"
+    "board/battery.cpp"
     "board/button.cpp"
     "board/retained.cpp"
     "factory/shipping.cpp"
@@ -29,7 +30,7 @@ idf_component_register(
   INCLUDE_DIRS "."
   EMBED_TXTFILES "portal/index.html"
   REQUIRES epd json mbedtls qrcode esp_wifi esp_netif esp_event esp_http_client esp_http_server
-           nvs_flash esp_timer esp_driver_gpio esp_driver_uart esp_pm
+           nvs_flash esp_timer esp_driver_gpio esp_driver_uart esp_pm esp_adc
 )
 
 idf_component_get_property(qr_dir espressif__qrcode COMPONENT_DIR)

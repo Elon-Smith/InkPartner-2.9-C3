@@ -31,6 +31,7 @@ struct RetainedState {
   button::Retained button;
   bool setupRequired;     // no usable configuration: wait for a user, no timer
   news::Cache news;        // headline/validators survive deep sleep, not reset
+  uint8_t batteryShown;    // battery bars last drawn + 1 (0: none yet)
 };
 
 namespace retained {

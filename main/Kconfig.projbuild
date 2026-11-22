@@ -51,7 +51,18 @@ config WEATHER_PIN_EPD_BUSY
 config WEATHER_PIN_BUTTON
     int "Configuration button (active low)"
     default 0
+config WEATHER_PIN_BATTERY_ADC
+    int "Battery divider (ADC1 input)"
+    default 1
 endmenu
+
+config WEATHER_BATTERY_SCALE_X1000
+    int "Battery divider ratio x1000 (cell mV per ADC mV)"
+    range 1000 10000
+    default 2000
+    help
+        Board1: 2:1 divider from the cell (ahead of the DC-DC). Adjust if a
+        multimeter on the cell disagrees with the mv in IP29_POWER/1.
 
 config WEATHER_EPD_2IN9D_SPI_HZ
     int "EPD_2IN9D SPI clock (Hz)"

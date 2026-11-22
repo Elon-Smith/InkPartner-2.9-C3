@@ -1,4 +1,5 @@
 #include "check.h"
+#include "board/battery.h"
 #include "board/power.h"
 #include "board/button.h"
 #include "board/retained.h"
@@ -35,6 +36,11 @@ bool timerAlso;
 bool ntpOk;
 uint32_t serverTime;
 portal::Exit portalExit;
+battery::Reading supply;     // what battery::sample() reports
+int supplySamples;
+bool radioAtSample;
+struct Icon{uint8_t bars;std::string page;};  // page: layout drawn just before
+std::vector<Icon> icons;
 uint32_t portalTimeout;
 power::Wake reset;
 std::deque<wifi::ConnectStatus> connections;
@@ -51,6 +57,7 @@ void init(){
  portalModel=-1;epd::mockDetected=epd::Model::Epd2in9d;epd::mockDetectCalls=0;
  newsRequests=0;newsOk=cancelNews=false;displayedMessage.clear();
  ntpOk=true;serverTime=0;
+ supply={true,3900,false};supplySamples=0;radioAtSample=false;icons.clear();
 }
 Sleep run(){try{app_main();}catch(Sleep s){return s;}throw std::runtime_error("app returned");}
 void dormant(){state.offline.mode=offline::Mode::ButtonSleep;state.clockFrameReady=false;gpio=true;input=button::Event::Short;}
@@ -82,6 +89,7 @@ bool lightSleep(uint32_t,int,bool){return true;}
 [[noreturn]]void deepSleepUntil(int64_t until){deepSleep((until-clockUs())/1000000);}
 [[noreturn]]void deepSleepButton(){appfake::state.button.waitingForRelease=appfake::pressed;appfake::state.button.pending=button::peek();throw appfake::Sleep{0,true};}
 }
+namespace battery {Reading sample(){++appfake::supplySamples;appfake::radioAtSample=appfake::radio;return appfake::supply;}}
 namespace config {bool load(const char*,AppConfig& cfg){cfg=appfake::cfg;return appfake::haveConfig;}bool save(const char*,const AppConfig&){return true;}}
 bool AppConfig::weatherReady() const{return true;}uint32_t AppConfig::weatherHash() const{return 1;}
 namespace wifi {
@@ -118,6 +126,7 @@ void drawPortalEnded(epd::Canvas&){appfake::pages.push_back("portal-ended");}
 void drawSleeping(epd::Canvas&){appfake::pages.push_back("sleeping");}
 void drawReconnecting(epd::Canvas&,bool){appfake::pages.push_back("connecting");}
 void drawConnectedWeatherFailed(epd::Canvas&){appfake::pages.push_back("internet-failed");}
+void drawBatteryIcon(epd::Canvas&,uint8_t bars){appfake::icons.push_back({bars,appfake::pages.empty()?std::string():appfake::pages.back()});}
 }
 int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t* cfg){++appfake::mounts;CHECK(!cfg->format_if_mount_failed);return appfake::fsOk?0:1;}
 int esp_littlefs_info(const char*,size_t* total,size_t* used){*total=*used=0;return 0;}
@@ -305,4 +314,53 @@ TEST(app_cold_boot_without_ntp_uses_weather_http_date) {
  init();valid=false;reset=power::Wake::PowerOn;ntpOk=false;fetchOk=true;connections={wifi::ConnectStatus::Connected};
  sleep=run();CHECK(!sleep.button);CHECK(fetches==1);CHECK(!state.timeValid);CHECK(pages.back()=="weather-failed");
  CHECK(state.network.failures==1);CHECK(sleep.seconds==60);
+}
+TEST(app_battery_icon_sampled_once_before_wifi_on_weather_wakes) {
+ using namespace appfake;
+ // One reading before the radio starts, bars drawn after the layout and remembered.
+ init();fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(supplySamples==1);CHECK(!radioAtSample);CHECK(pages.back()=="weather-clock");
+ CHECK(icons.size()==1);CHECK(icons.back().bars==4);CHECK(icons.back().page=="weather-clock");
+ CHECK(state.batteryShown==5);
+ // Minute wakes never sample or redraw it (no ADC/time cost per minute).
+ const int before=supplySamples;state.forceWeather=false;state.nextWeather=now+3600;
+ for(int i=0;i<3;++i){now+=60;run();}CHECK(supplySamples==before);CHECK(icons.size()==1);
+ // A boundary wobble within the hysteresis keeps 4 bars; a clear drop shows 3.
+ init();state.batteryShown=5;supply={true,3875,false};fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(icons.back().bars==4);CHECK(state.batteryShown==5);
+ init();state.batteryShown=5;supply={true,3860,false};fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(icons.back().bars==3);CHECK(state.batteryShown==4);
+ // Weather-only layout gets the icon too.
+ init();state.showTime=0;cfg.showTime=0;fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(pages.back()=="weather-only");CHECK(icons.size()==1);CHECK(icons.back().page=="weather-only");
+}
+TEST(app_battery_icon_follows_voltage_and_hides_without_a_cell_reading) {
+ using namespace appfake;
+ // No USB sensing: a charger voltage just shows as bars.
+ init();state.batteryShown=3;supply={true,4190,false};fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(icons.size()==1);CHECK(icons.back().bars==5);CHECK(state.batteryShown==6);
+ // A pin above the ADC range (e.g. open R15) clips; an ADC error or a voltage no
+ // cell can have: the weather page is drawn without an icon, history kept.
+ for(auto reading:{battery::Reading{false,0,true},battery::Reading{false,0,false},battery::Reading{false,1200,false},battery::Reading{false,5100,false}}){
+  init();state.batteryShown=4;supply=reading;fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+  CHECK(pages.back()=="weather-clock");CHECK(icons.empty());CHECK(state.batteryShown==4);
+ }
+ // Failed weather keeps the old picture: no icon redraw.
+ init();fetchOk=false;connections={wifi::ConnectStatus::Connected};run();CHECK(icons.empty());
+ // Portal save draws weather with the AP stopped; sampled once, after it.
+ init();input=button::Event::Long;saved=true;run();CHECK(portals==1);CHECK(supplySamples==1);CHECK(!radioAtSample);CHECK(icons.size()==1);
+}
+TEST(app_cold_boot_checks_battery_divider_once_for_the_flasher) {
+ using namespace appfake;
+ // Power-on (also the boot after flashing): sampled before anything else,
+ // reused by the weather cycle; never on deep-sleep minute wakes.
+ init();valid=false;reset=power::Wake::PowerOn;fetchOk=true;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(supplySamples==1);CHECK(!radioAtSample);CHECK(icons.size()==1);
+ init();state.forceWeather=false;state.nextWeather=now+3600;run();CHECK(supplySamples==0);
+ // Without configuration (test-mode flashing) the check still runs before setup.
+ init();valid=false;reset=power::Wake::PowerOn;haveConfig=false;run();CHECK(portals==1);CHECK(supplySamples==1);CHECK(icons.empty());
+ CHECK(std::string(battery::verdict({true,3987,false}))=="ok");
+ CHECK(std::string(battery::verdict({false,0,true}))=="clipped");
+ CHECK(std::string(battery::verdict({false,5100,false}))=="range");
+ CHECK(std::string(battery::verdict({false,0,false}))=="error");
 }

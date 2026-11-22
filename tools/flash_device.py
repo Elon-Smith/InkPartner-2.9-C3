@@ -41,22 +41,44 @@ def rewrite_flash(esptool, esp, folder, mode):
         raise RuntimeError('NVS/PHY 清空校验失败')
     print('四段写入与设备端校验通过；旧设置已清空。', flush=True)
 
+BATTERY = re.compile(r'IP29_BATTERY/1 status=(\w+) mv=(\w+)')
+
+def battery_mv(text):
+    """Cell millivolts from the cold-boot divider check; None before it is printed.
+
+    The firmware prints it first on every cold boot (before the display), so a
+    display receipt without it means it will not come.
+    """
+    match = BATTERY.search(text)
+    if not match:
+        return None
+    status, mv = match.groups()
+    if status != 'ok':
+        raise RuntimeError(f'电池 ADC 检测失败（{status}，读数 {mv}）：GPIO1 分压读数不是电池电压。'
+                           '请检查电池是否接好、分压电阻 R12/R15 是否虚焊或缺件（正常分压点约 2 V）。')
+    return int(mv)
+
 def boot_status(text, mode='test'):
     if re.search(r'LittleFS mount failed|safe sleep|Guru Meditation|panic|Brownout|invalid header|IP29_FACTORY/1.*"event":"FAIL"', text, re.I):
         raise RuntimeError('启动失败：' + text.strip()[-1400:])
     if 'IP29_FACTORY/1' in text and '"event":"WAITING"' in text:
         # A freshly erased board holds a pending marker, never an armed one.
         raise RuntimeError('启动出现非预期的出厂等待状态，未判定成功。')
+    battery = battery_mv(text)
     if mode == 'ship':
         if 'IP29_READY/1 display' in text:
             raise RuntimeError('出货镜像没有进入品牌页休眠，而是显示了其他画面；未判定成功。')
-        # Firmware order: BEGIN -> RESOURCES_OK -> DISPLAY_OK -> SLEEP_ARMED -> deep sleep.
-        if all(f'"event":"{event}"' in text for event in ('RESOURCES_OK', 'DISPLAY_OK', 'SLEEP_ARMED')):
-            return 'shipping-sleep'
+        # Firmware order: battery check -> BEGIN -> RESOURCES_OK -> DISPLAY_OK -> SLEEP_ARMED -> deep sleep.
+        if not all(f'"event":"{event}"' in text for event in ('RESOURCES_OK', 'DISPLAY_OK', 'SLEEP_ARMED')):
+            return None
+        status = 'shipping-sleep'
+    elif 'IP29_READY/1 display' in text:
+        status = 'display'
+    else:
         return None
-    if 'IP29_READY/1 display' in text:
-        return 'display'
-    return None
+    if battery is None:
+        raise RuntimeError('屏幕已正常显示，但没有收到电池 ADC 检测结果（IP29_BATTERY）；未判定成功。')
+    return status
 
 def flash(port, baud, folder, manifest, mode):
     import esptool
@@ -95,6 +117,7 @@ def flash(port, baud, folder, manifest, mode):
                     ready_at = time.monotonic()
             if ready_at and time.monotonic() - ready_at >= 3:
                 print('\nINK29_BOOT:' + status, flush=True)
+                print(f'屏幕驱动与电池 ADC 检测均通过（电池 {battery_mv(text) / 1000:.2f} V）。', flush=True)
                 if mode == 'ship':
                     print('品牌页已显示，设备已进入仅 IO0 唤醒的出货休眠。可直接拔线装箱；'
                           '重新通电仍保持休眠，用户按一下右侧 IO0 后进入配网。', flush=True)
