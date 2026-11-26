@@ -113,7 +113,8 @@ esp_err_t event(esp_http_client_event_t* e) {
   return t.invalid || t.interrupted ? ESP_FAIL : ESP_OK;
 }
 HttpResponse request(const std::string& host, const std::string& path, uint32_t budgetMs,
-                     operation::Cancel cancel, const HttpStream* stream) {
+                     operation::Cancel cancel, const HttpStream* stream,
+                     const char* referer = "https://www.weather.com.cn/") {
   HttpResponse result;
   result.cancelled = cancel.requested();
   if (result.cancelled || budgetMs < 100) return result;
@@ -135,7 +136,7 @@ HttpResponse request(const std::string& host, const std::string& path, uint32_t 
   auto client = esp_http_client_init(&cfg);
   if (!client) return result;
   esp_http_client_set_header(client, "Host", host.c_str());
-  if (!stream) esp_http_client_set_header(client, "Referer", "https://www.weather.com.cn/");
+  if (!stream && referer) esp_http_client_set_header(client, "Referer", referer);
   if (stream && stream->ifNoneMatch && *stream->ifNoneMatch)
     esp_http_client_set_header(client, "If-None-Match", stream->ifNoneMatch);
   if (stream && stream->ifModifiedSince && *stream->ifModifiedSince)
@@ -170,4 +171,15 @@ HttpResponse httpsGet(const std::string& host, const std::string& path, uint32_t
 HttpResponse httpsNewsGet(uint32_t budgetMs, const HttpStream& stream, operation::Cancel cancel) {
   if (!stream.consume) return {};
   return request("www.chinanews.com.cn", "/rss/importnews.xml", std::min<uint32_t>(4000, budgetMs), cancel, &stream);
+}
+static bool stockHost(const std::string& host) { return host == "qt.gtimg.cn" || host == "web.ifzq.gtimg.cn"; }
+HttpResponse httpsStockGet(const std::string& host, const std::string& path, uint32_t budgetMs,
+                           operation::Cancel cancel) {
+  if (!stockHost(host)) return {};
+  return request(host, path, budgetMs, cancel, nullptr, nullptr);
+}
+HttpResponse httpsStockStream(const std::string& host, const std::string& path, uint32_t budgetMs,
+                              const HttpStream& stream, operation::Cancel cancel) {
+  if (!stockHost(host) || !stream.consume) return {};
+  return request(host, path, budgetMs, cancel, &stream);
 }

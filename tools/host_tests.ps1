@@ -22,7 +22,8 @@ $sources = @(
   'main/portal/portal_state.cpp', 'main/portal/dns_packet.cpp', 'main/ui/bitmaps.cpp', 'main/ui/layout.cpp',
   'main/weather/backoff.cpp', 'main/weather/weather_parse.cpp', 'main/weather/weather_util.cpp'
   'tests/host/test_news.cpp', 'main/news/news.cpp', 'main/news/rss.cpp', 'main/board/retained.cpp',
-  'tests/host/test_factory.cpp', 'main/factory/shipping.cpp'
+  'tests/host/test_factory.cpp', 'main/factory/shipping.cpp',
+  'tests/host/test_pages.cpp', 'main/ui/pages.cpp', 'main/calendar/cn_calendar.cpp', 'main/stock/stock_parse.cpp'
 ) | ForEach-Object { Join-Path $root $_ }
 
 & $cc -c -O1 "$cjson/cJSON.c" -o "$out/cJSON.o"
@@ -60,7 +61,8 @@ if ($LASTEXITCODE) { throw 'power tests failed' }
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror `
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_app_flow.cpp" "$root/tests/host/test_app_hours.cpp" "$root/main/app_main.cpp" `
-  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" -o "$out/app_tests.exe"
+  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
+  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" -o "$out/app_tests.exe"
 if ($LASTEXITCODE) { throw 'app flow test compile failed' }
 & "$out/app_tests.exe" $root
 if ($LASTEXITCODE) { throw 'app flow tests failed' }
@@ -70,7 +72,8 @@ if ($LASTEXITCODE) { throw 'app flow tests failed' }
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror `
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_clock_timing.cpp" "$root/main/app_main.cpp" `
-  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" -o "$out/clock_tests.exe"
+  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
+  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" -o "$out/clock_tests.exe"
 if ($LASTEXITCODE) { throw 'clock timing test compile failed' }
 & "$out/clock_tests.exe" $root
 if ($LASTEXITCODE) { throw 'clock timing tests failed' }
@@ -89,7 +92,7 @@ if ($LASTEXITCODE) { throw 'portal cancellation tests failed' }
 
 # Real portal handlers, draft rules and config save in the order index.html
 # calls them (no secrets in responses, time sync, finish/expiry, legacy paths).
-& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$out/cJSON.o" -o "$out/contract_tests.exe"
+& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$out/cJSON.o" -o "$out/contract_tests.exe"
 if ($LASTEXITCODE) { throw 'portal contract test compile failed' }
 & "$out/contract_tests.exe" $root
 if ($LASTEXITCODE) { throw 'portal contract tests failed' }

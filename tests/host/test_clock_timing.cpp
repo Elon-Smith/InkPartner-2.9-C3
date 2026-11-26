@@ -14,6 +14,7 @@
 #include "net/https.h"
 #include "portal/portal.h"
 #include "ui/layout.h"
+#include "ui/pages.h"
 #include "ui/power_screens.h"
 #include "weather/weather.h"
 #include <stdexcept>
@@ -126,6 +127,15 @@ void drawSleeping(epd::Canvas&) {}
 void drawReconnecting(epd::Canvas&, bool) {}
 void drawConnectedWeatherFailed(epd::Canvas&) {}
 void drawBatteryIcon(epd::Canvas&, uint8_t) {}
+}
+namespace ui {
+void drawCalendar(epd::Canvas&, const cal::Date&) {}
+void drawStockChart(epd::Canvas&, const stock::Quote&, const stock::Series&, uint32_t) {}
+void drawStockList(epd::Canvas&, const std::vector<stock::Quote>&, const std::vector<stock::Series>&, uint32_t) {}
+void drawStockFailed(epd::Canvas&) {}
+}
+namespace stock {
+Result fetch(const std::vector<std::string>&, size_t, uint32_t, operation::Cancel) { return {}; }
 }
 namespace battery { Reading sample() { return {true, 3900, false}; } }
 int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t*) { return 0; }

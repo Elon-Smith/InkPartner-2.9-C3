@@ -7,6 +7,10 @@
 //    filesystem, load /config.json, connect, fetch weather.com.cn, full refresh.
 //  * Portal (three-second hold, or no usable configuration): open access
 //    point and settings page for ten minutes.
+// The configured pages (weather, calendar, stock chart, stock list) take
+// turns on a short press. Only the weather page has the minute clock; the
+// calendar redraws at midnight and the stock pages in trading sessions, all
+// through the same due time (nextWeather) and full-refresh path.
 #include "sdkconfig.h"
 #if CONFIG_WEATHER_DIAGNOSTICS
 #define LOG_LOCAL_LEVEL ESP_LOG_INFO
@@ -20,6 +24,7 @@
 #include "board/button.h"
 #include "board/power.h"
 #include "board/retained.h"
+#include "calendar/cn_calendar.h"
 #include "config/app_config.h"
 #include "epd/canvas.h"
 #include "epd/panel.h"
@@ -37,7 +42,9 @@
 #include "news/news.h"
 #include "portal/portal.h"
 #include "sdkconfig.h"
+#include "stock/stock.h"
 #include "ui/layout.h"
+#include "ui/pages.h"
 #include "ui/power_screens.h"
 #include "factory/shipping.h"
 #include "factory/generated.h"
@@ -56,6 +63,9 @@ constexpr uint32_t kNtpTimeoutMs = 3000;
 constexpr uint32_t kNtpIntervalSeconds = 6 * 3600;
 constexpr uint32_t kWeatherOnlyWakeSeconds = 1800;
 constexpr uint32_t kMinTrustedUnix = 1609459200;  // 2021-01-01
+constexpr uint32_t kCalendarNtpSeconds = 24 * 3600;  // the calendar only needs the date
+constexpr uint32_t kStockBudgetMs = 20000;
+constexpr uint16_t kStockBackoffMinutes = 30;
 constexpr uint8_t kModel2in9d = static_cast<uint8_t>(epd::Model::Epd2in9d);
 #if CONFIG_WEATHER_EPD_LIGHT_SLEEP
 constexpr bool kEpdLightSleep = true;
@@ -85,7 +95,10 @@ bool canUpdateClock() {
   return st().settingsValid && st().showTime == 1 && clockTrusted() && st().clockFrameReady && !dRecoveryNeeded();
 }
 
+bool weatherPage() { return st().page == static_cast<uint8_t>(Page::Weather); }
+
 bool windowOpen(uint32_t now, uint32_t offset = 0) {
+  if (!weatherPage()) return true;   // other pages schedule their own refreshes
   if (!clockTrusted()) return true;  // an unknown clock must reach NTP
   const int hour = timesync::local(now + offset).hour;
   return hour >= st().startHour && hour < st().endHour;
@@ -145,15 +158,43 @@ uint32_t networkWaitSeconds(uint32_t now) {
   return left > 0 ? static_cast<uint32_t>(left) : 0;
 }
 
+bool pageEnabled(const AppConfig& c, uint8_t page) {
+  for (uint8_t p : c.pages) if (p == page) return true;
+  return false;
+}
+
+// Backoff identity per page: weather keeps the location hash; stock pages add
+// the page and codes, so a quote failure never delays weather and vice versa.
+uint32_t pageHash(const AppConfig& c, uint8_t page) {
+  uint32_t hash = c.weatherHash();
+  if (page == static_cast<uint8_t>(Page::Weather)) return hash;
+  hash = (hash ^ page) * 16777619u;
+  for (const auto& code : c.stocks) for (char ch : code) hash = (hash ^ static_cast<uint8_t>(ch)) * 16777619u;
+  return hash;
+}
+
 void adoptSettings(const AppConfig& c) {
   RetainedState& s = st();
   s.settingsValid = true;
+  if (!pageEnabled(c, s.page)) s.page = c.pages.empty() ? static_cast<uint8_t>(Page::Weather) : c.pages.front();
   s.model = c.epdModel;
-  s.showTime = c.showTime;
+  // The minute clock belongs to the weather page only.
+  s.showTime = weatherPage() ? c.showTime : 0;
   s.startHour = c.startHour;
   s.endHour = c.endHour;
   s.sleepMinutes = c.sleepMinutes;
-  s.weatherHash = c.weatherHash();
+  s.weatherHash = pageHash(c, s.page);
+}
+
+// Short press: the next configured page, refreshed right away.
+void advancePage(const AppConfig& c) {
+  if (c.pages.size() < 2) return;
+  size_t i = 0;
+  while (i < c.pages.size() && c.pages[i] != st().page) ++i;
+  st().page = c.pages[(i + 1) % c.pages.size()];
+  st().forceWeather = true;
+  adoptSettings(c);
+  ESP_LOGI(TAG, "page: %u", static_cast<unsigned>(st().page));
 }
 
 bool mountFilesystem() {
@@ -458,13 +499,7 @@ const char* supplyMillivolts(char (&text)[8]) {
   return text;
 }
 
-void showWeather(const AppConfig& cfg, const WeatherData& weather) {
-  const bool withClock = cfg.showTime == 1 && clockTrusted();
-  if (withClock) {
-    drawnClock = displayTime(timesync::now());
-    char digits[4]; clockDigits(drawnClock, digits);
-    ui::drawWeatherWithClock(canvas, weather, digits);
-  } else ui::drawWeatherOnly(canvas, weather);
+void drawSupplyIcon() {
   // Bars from the measured voltage, on USB too (no USB sense: the divider then
   // shows the charger's voltage). A reading that is not a cell voltage (ADC
   // error, clipped divider) draws no icon.
@@ -479,7 +514,46 @@ void showWeather(const AppConfig& cfg, const WeatherData& weather) {
   // Machine-readable for bench checks; no identifiers.
   printf("IP29_POWER/1 mv=%s bars=%s\n", supplyMillivolts(mv), bars);
   fflush(stdout);
+}
+
+void showWeather(const AppConfig& cfg, const WeatherData& weather) {
+  const bool withClock = cfg.showTime == 1 && clockTrusted();
+  if (withClock) {
+    drawnClock = displayTime(timesync::now());
+    char digits[4]; clockDigits(drawnClock, digits);
+    ui::drawWeatherWithClock(canvas, weather, digits);
+  } else ui::drawWeatherOnly(canvas, weather);
+  drawSupplyIcon();
   showFrame(cfg.epdModel, withClock);
+}
+
+// Calendar page from the trusted clock; the next refresh is local midnight.
+void showCalendar(const AppConfig& cfg) {
+  ui::drawCalendar(canvas, cal::localDate(timesync::now()));
+  drawSupplyIcon();
+  showFrame(cfg.epdModel, false);
+  st().forceWeather = false;
+  st().nextWeather = cal::nextLocalMidnight(timesync::now()) + 5;
+}
+
+bool stockChartPage() { return st().page == static_cast<uint8_t>(Page::StockChart); }
+
+// Quotes for the current stock page over the connected station; the page is
+// drawn by showStocks after Wi-Fi stops.
+stock::Result fetchStocks(const AppConfig& cfg) {
+  std::vector<std::string> codes = cfg.stocks;
+  if (stockChartPage() && codes.size() > 1) codes.resize(1);
+  return stock::fetch(codes, codes.size(), kStockBudgetMs, button::cancellation());
+}
+
+void showStocks(const AppConfig& cfg, const stock::Result& r) {
+  const uint32_t now = timesync::now();
+  if (stockChartPage()) ui::drawStockChart(canvas, r.quotes.front(), r.series.empty() ? stock::Series{} : r.series.front(), now);
+  else ui::drawStockList(canvas, r.quotes, r.series, now);
+  drawSupplyIcon();
+  showFrame(cfg.epdModel, false);
+  st().forceWeather = false;
+  st().nextWeather = stock::nextRefresh(now, stock::marketClosedToday(r.quotes.front().stamp, now));
 }
 bool fitsNews(void* context, const std::string& text) {
   const auto& cfg = *static_cast<const AppConfig*>(context);
@@ -502,6 +576,20 @@ void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
   st().forceWeather = false; st().portalAttempted = false;
   st().setupRequired = false;
   st().nextWeather = timesync::now() + static_cast<uint32_t>(cfg.sleepMinutes) * 60;
+  if (st().page == static_cast<uint8_t>(Page::Calendar)) {
+    wifi::stop();
+    if (clockTrusted()) showCalendar(cfg);
+    else { st().forceWeather = true; st().nextWeather = timesync::now(); }
+    return;
+  }
+  if (!weatherPage()) {
+    // The station is still up: show the first stock page right away.
+    const auto quotes = fetchStocks(cfg);
+    wifi::stop();
+    if (quotes.ok && clockTrusted()) showStocks(cfg, quotes);
+    else { st().forceWeather = true; st().nextWeather = timesync::now(); }  // retry on the next wake
+    return;
+  }
   WeatherData display = weather;
   updateNews(cfg, display);
   // The portal HTTP server is already stopped and the settings committed.
@@ -529,10 +617,116 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   return result == portal::Exit::Saved;
 }
 
+// Calendar page: no network unless the clock needs NTP (cold boot, or a day
+// since the last sync). A failed sync with a trusted clock still redraws.
+[[noreturn]] void calendarCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected) {
+  RetainedState& s = st();
+  const uint32_t now = timesync::now();
+  if (alreadyConnected || !clockTrusted() || now - s.lastNtpSync >= kCalendarNtpSeconds) {
+    if (!alreadyConnected) sampleSupply();
+    const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
+        wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+    yieldToSetup();
+    if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
+    if (connection.connected() &&
+        timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok) {
+      s.timeValid = true;
+      s.lastNtpSync = timesync::now();
+    }
+    yieldToSetup();
+    wifi::stop();
+    if (!clockTrusted()) {
+      s.forceWeather = true;
+      backoff::recordNetworkFailure(s.network, false, now);
+      if (firstRun) {
+        ui::drawWifiFailed(canvas);
+        showFrame(cfg.epdModel, false);
+      }
+      sleepUntilNetworkRetry();
+    }
+  }
+  s.network = NetworkRetry{};
+  s.offline = {};
+  showCalendar(cfg);
+  sleepUntilNextWake();
+}
+
+// Stock pages: quotes on the trading-session schedule with the weather path's
+// connection and NTP / HTTP Date handling; backoff keyed by pageHash.
+[[noreturn]] void stockCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected, bool manualUpdate) {
+  RetainedState& s = st();
+  uint32_t now = timesync::now();
+  if (backoff::weatherBlocked(s.weather, s.weatherHash, clockTrusted(), now) && !manualUpdate) {
+    if (alreadyConnected) wifi::stop();
+    ESP_LOGW(TAG, "Stock request deferred by backoff (class %u)", s.weather.failureClass);
+    const uint32_t wait = weatherWaitSeconds(now);
+    sleepFor(wait ? (wait > 3600 ? 3600 : wait) : 60);
+  }
+  if (!alreadyConnected) sampleSupply();
+  const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
+      wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+  yieldToSetup();
+  if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
+  if (!connection.connected()) {
+    wifi::stop();
+    s.forceWeather = true;
+    backoff::recordNetworkFailure(s.network, clockTrusted(), timesync::now());
+    if (firstRun) {
+      ui::drawWifiFailed(canvas);
+      showFrame(cfg.epdModel, false);
+    }
+    sleepUntilNetworkRetry();
+  }
+  const bool hadTime = clockTrusted();
+  const bool ntpWanted = !hadTime || now - s.lastNtpSync >= kNtpIntervalSeconds;
+  const bool ntpOk = ntpWanted && timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok;
+  yieldToSetup();
+  if (ntpOk) {
+    s.timeValid = true;
+    s.lastNtpSync = timesync::now();
+  }
+  const stock::Result result = fetchStocks(cfg);
+  yieldToSetup();
+  if (result.cancelled) sleepFor(0);
+  if (result.ok && result.serverTime && ntpWanted && !ntpOk) {
+    timesync::set(result.serverTime); s.timeValid = true; s.lastNtpSync = result.serverTime;
+  }
+  wifi::stop();
+  now = timesync::now();
+  if (!clockTrusted()) {
+    s.forceWeather = true;
+    backoff::recordNetworkFailure(s.network, false, now);
+    if (firstRun) {
+      ui::drawWifiFailed(canvas);
+      showFrame(cfg.epdModel, false);
+    }
+    sleepUntilNetworkRetry();
+  }
+  s.network = NetworkRetry{};
+  s.offline = {};
+  backoff::recordWeather(s.weather, result.ok ? weather::Failure::None : result.failure, 0, s.weatherHash,
+                        kStockBackoffMinutes, now);
+  ESP_LOGI(TAG, "stocks: ok=%d quotes=%u", result.ok, unsigned(result.quotes.size()));
+  if (result.ok) {
+    showStocks(cfg, result);
+  } else {
+    s.forceWeather = false;
+    s.nextWeather = stock::nextRefresh(now, false);
+    // Keep the previous picture; a fresh start or a press shows the error.
+    if (firstRun || manualUpdate) {
+      ui::drawStockFailed(canvas);
+      showFrame(cfg.epdModel, false);
+    }
+  }
+  sleepUntilNextWake();
+}
+
 [[noreturn]] void weatherCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected = false,
                               bool manualRecovery = false, bool manualUpdate = false) {
   button::setContext(button::Context::Updating);
   yieldToSetup();
+  if (st().page == static_cast<uint8_t>(Page::Calendar)) calendarCycle(cfg, firstRun, alreadyConnected);
+  if (!weatherPage()) stockCycle(cfg, firstRun, alreadyConnected, manualUpdate || manualRecovery);
   RetainedState& s = st();
   uint32_t now = timesync::now();
 
@@ -672,6 +866,7 @@ extern "C" void app_main() {
   const power::Wake wake = power::wakeReason();
   const bool retainedValid = retained::load(wake == power::Wake::DeepSleep);
   RetainedState& s = st();
+  if (!retainedValid) s.page = kPageCount;  // a fresh start shows the first configured page
   ESP_LOGI(TAG, "boot: reset=%s retained=%d settings=%d clock=%d", power::resetReasonName(), retainedValid,
            s.settingsValid, clockTrusted());
 
@@ -735,6 +930,8 @@ extern "C" void app_main() {
              cfg.showTime, cfg.sleepMinutes, cfg.startHour, cfg.endHour, cfg.city.c_str(),
              unsigned(cfg.wifiSsid.size()));
     adoptSettings(cfg);
+    // A short press shows the next page (a single page just refreshes).
+    if (manualUpdate && !manualRecovery && !wasDormant && !s.setupRequired) advancePage(cfg);
   } else {
     ESP_LOGW(TAG, "no valid /config.json");
   }

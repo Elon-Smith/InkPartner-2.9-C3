@@ -27,3 +27,9 @@ struct HttpStream {
 // closes the response early after the consumer has a complete usable item.
 HttpResponse httpsNewsGet(uint32_t budgetMs, const HttpStream& stream,
                           operation::Cancel cancel = {});
+// Fixed Tencent quote hosts (qt.gtimg.cn, web.ifzq.gtimg.cn), no Referer.
+// Plain bodies are bounded to 16 KiB, streams to 32 KiB like the news feed.
+HttpResponse httpsStockGet(const std::string& host, const std::string& path, uint32_t budgetMs,
+                           operation::Cancel cancel = {});
+HttpResponse httpsStockStream(const std::string& host, const std::string& path, uint32_t budgetMs,
+                              const HttpStream& stream, operation::Cancel cancel = {});

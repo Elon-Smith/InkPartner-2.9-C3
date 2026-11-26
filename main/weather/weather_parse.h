@@ -17,6 +17,10 @@ int mapIcon(int iconCode);
 uint8_t glyphForIcon(int iconIndex);
 std::string weekday(const std::string& isoDate);
 bool lunarDate(const std::string& isoDate, std::string& out);
+struct LunarParts { int year = 0, month = 0, day = 0; bool leap = false; };
+// Numeric lunar date for 2020-01-25..2099; month 1..12, day 1..30.
+bool lunarParts(const std::string& isoDate, LunarParts& out);
+std::string lunarMonthDay(const LunarParts& parts);  // "闰四月初一"
 bool isShortMessage(const char* text);
 void prepareMessage(WeatherData& data);
 }  // namespace weather

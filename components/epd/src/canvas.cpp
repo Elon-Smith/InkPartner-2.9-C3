@@ -134,6 +134,34 @@ bool Canvas::fitsText12(int16_t x, int16_t y, const char* utf8, uint8_t lines) c
   return ok;
 }
 
+int16_t Canvas::measureText(const char* utf8) const {
+  if (utf8 == nullptr || !*utf8) return 0;
+  const size_t size = glyphBytes();
+  if (size == 0 || size > kMaxGlyphBytes) return 0;
+  uint16_t codes[kMaxChars + 1];
+  const size_t count = decodeUtf8(utf8, codes);
+  FILE* f = openFont(fontRoot_, fontFile_);
+  if (f == nullptr) return 0;
+  const size_t stride = static_cast<size_t>((fontHeight_ + 7) / 8);
+  const uint8_t lastMask = raster::topBitMask(static_cast<uint8_t>(fontHeight_ - 8 * (stride - 1)));
+  uint8_t glyph[kMaxGlyphBytes];
+  int advance = 0, cursor = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (fseek(f, static_cast<long>(codes[i]) * static_cast<long>(size), SEEK_SET) != 0 ||
+        fread(glyph, 1, size, f) != size) continue;
+    if (codes[i] >= 0xff) { advance += fontWidth_; continue; }
+    for (int column = 0; column < fontWidth_; ++column) {
+      const uint8_t* bytes = glyph + column * stride;
+      bool ink = false;
+      for (size_t b = 0; b < stride && !ink; ++b) ink = (b + 1 == stride ? bytes[b] & lastMask : bytes[b]) != 0;
+      if (ink) cursor = column;
+    }
+    advance += cursor + 1;
+  }
+  fclose(f);
+  return static_cast<int16_t>(advance);
+}
+
 void Canvas::drawGlyph(int16_t x, int16_t y, uint16_t code) {
   const size_t size = glyphBytes();
   if (size == 0 || size > kMaxGlyphBytes) return;

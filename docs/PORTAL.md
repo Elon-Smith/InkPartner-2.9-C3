@@ -27,7 +27,7 @@
 | `/finish/ack` | POST | 页面确认已显示完成页，结束响应恢复宽限期 |
 | `/finish` | POST | 检查当下联网、天气日期和验证状态，原子保存；完成响应后复用天气刷新，再关闭热点 |
 
-草稿字段：`wifi_ssid`、`password`、`open_network`、`invalidate_network`、`location_auto`、`location_id`、`location_name`、`screen`、`showtime`、`interval_minutes`、`start`、`end`。拒绝未知字段和重复键。屏幕只接受 `epd2in9d`/`wx29`，更新频率 30–240 分钟且为 30 的倍数，时段为同一天的 `[start,end)`。
+草稿字段：`wifi_ssid`、`password`、`open_network`、`invalidate_network`、`location_auto`、`location_id`、`location_name`、`screen`、`showtime`、`interval_minutes`、`start`、`end`、`pages`、`stocks`。拒绝未知字段和重复键。`pages` 为按顺序排列的 1–4 个不重复页面名（`weather`/`calendar`/`chart`/`list`），`stocks` 为 1–5 个 `sh`/`sz`/`bj` 加 6 位数字的代码（逗号或空格分隔，不区分大小写，去重后保存为小写）。屏幕只接受 `epd2in9d`/`wx29`，更新频率 30–240 分钟且为 30 的倍数，时段为同一天的 `[start,end)`。
 
 慢操作在主任务串行执行，HTTP 服务继续响应；`/status.job` 的 `id/kind/state/error` 表示运行中、完成或失败。忙时新操作返回 409；窗口关闭返回 410；校验失败返回 400；持久化失败返回 500。旧 `/saveconfig` 和 `/reset` 不再提供写入或退出能力，避免绕过验证。
 

@@ -7,6 +7,7 @@
 #include "net/time_sync.h"
 #include "portal/portal.h"
 #include "ui/layout.h"
+#include "ui/pages.h"
 #include "ui/power_screens.h"
 #include "weather/weather.h"
 #include "net/https.h"
@@ -38,6 +39,7 @@ uint32_t serverTime;
 portal::Exit portalExit;
 battery::Reading supply;     // what battery::sample() reports
 int supplySamples;
+int stockFetches; size_t stockSeries; bool stockOk;
 bool radioAtSample;
 struct Icon{uint8_t bars;std::string page;};  // page: layout drawn just before
 std::vector<Icon> icons;
@@ -58,6 +60,7 @@ void init(){
  newsRequests=0;newsOk=cancelNews=false;displayedMessage.clear();
  ntpOk=true;serverTime=0;
  supply={true,3900,false};supplySamples=0;radioAtSample=false;icons.clear();
+ stockFetches=0;stockSeries=0;stockOk=true;
 }
 Sleep run(){try{app_main();}catch(Sleep s){return s;}throw std::runtime_error("app returned");}
 void dormant(){state.offline.mode=offline::Mode::ButtonSleep;state.clockFrameReady=false;gpio=true;input=button::Event::Short;}
@@ -127,6 +130,18 @@ void drawSleeping(epd::Canvas&){appfake::pages.push_back("sleeping");}
 void drawReconnecting(epd::Canvas&,bool){appfake::pages.push_back("connecting");}
 void drawConnectedWeatherFailed(epd::Canvas&){appfake::pages.push_back("internet-failed");}
 void drawBatteryIcon(epd::Canvas&,uint8_t bars){appfake::icons.push_back({bars,appfake::pages.empty()?std::string():appfake::pages.back()});}
+}
+namespace ui {
+void drawCalendar(epd::Canvas&,const cal::Date&){appfake::pages.push_back("calendar");}
+void drawStockChart(epd::Canvas&,const stock::Quote&,const stock::Series&,uint32_t){appfake::pages.push_back("stock-chart");}
+void drawStockList(epd::Canvas&,const std::vector<stock::Quote>& q,const std::vector<stock::Series>&,uint32_t){appfake::pages.push_back("stock-list-"+std::to_string(q.size()));}
+void drawStockFailed(epd::Canvas&){appfake::pages.push_back("stock-failed");}
+}
+namespace stock {
+Result fetch(const std::vector<std::string>& codes,size_t series,uint32_t,operation::Cancel){
+ using namespace appfake;++stockFetches;stockSeries=series;CHECK(radio);Result r;if(!stockOk)return r;
+ for(const auto& c:codes){Quote q;q.code=c;q.name="测试";q.price="10.00";q.prevCloseValue=10;q.stamp="20231115150000";r.quotes.push_back(q);}
+ r.series.resize(r.quotes.size());r.ok=true;r.failure=weather::Failure::None;return r;}
 }
 int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t* cfg){++appfake::mounts;CHECK(!cfg->format_if_mount_failed);return appfake::fsOk?0:1;}
 int esp_littlefs_info(const char*,size_t* total,size_t* used){*total=*used=0;return 0;}
@@ -363,4 +378,66 @@ TEST(app_cold_boot_checks_battery_divider_once_for_the_flasher) {
  CHECK(std::string(battery::verdict({false,0,true}))=="clipped");
  CHECK(std::string(battery::verdict({false,5100,false}))=="range");
  CHECK(std::string(battery::verdict({false,0,false}))=="error");
+}
+
+TEST(app_short_press_cycles_to_calendar_without_radio) {
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::Weather),uint8_t(Page::Calendar)};state.page=uint8_t(Page::Weather);state.forceWeather=false;
+ state.lastNtpSync=now-3600;state.nextWeather=now+3600;gpio=true;input=button::Event::Short;
+ auto sleep=run();
+ CHECK(state.page==uint8_t(Page::Calendar));CHECK(pages.size()==1&&pages.back()=="calendar");
+ CHECK(connects==0&&fetches==0);CHECK(state.showTime==0);CHECK(!sleep.button);
+ CHECK(state.nextWeather>now);CHECK(icons.size()==1&&icons[0].page=="calendar");
+ // Minute wakes on the calendar page draw no clock and do not touch the radio.
+ gpio=false;now+=sleep.seconds;const int draws=clockDraws;sleep=run();
+ CHECK(clockDraws==draws&&connects==0&&pages.size()==1);
+ // Another press wraps around to the weather page and fetches it.
+ gpio=true;input=button::Event::Short;connections={wifi::ConnectStatus::Connected};fetchOk=true;run();
+ CHECK(state.page==uint8_t(Page::Weather));CHECK(fetches==1);CHECK(pages.back()=="weather-clock");CHECK(state.showTime==1);
+}
+
+TEST(app_calendar_syncs_time_once_a_day) {
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::Calendar)};state.page=uint8_t(Page::Calendar);state.lastNtpSync=now-25*3600;
+ connections={wifi::ConnectStatus::Connected};
+ run();
+ CHECK(connects==1&&fetches==0&&!radio);CHECK(pages.back()=="calendar");CHECK(state.lastNtpSync==now);
+}
+
+TEST(app_stock_list_fetches_all_codes_and_schedules_next_session) {
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::StockList),uint8_t(Page::StockChart)};cfg.stocks={"sh000001","sz000001","sh600519"};
+ state.page=uint8_t(Page::StockList);connections={wifi::ConnectStatus::Connected};
+ run();
+ CHECK(stockFetches==1&&stockSeries==3&&fetches==0&&!radio);CHECK(pages.back()=="stock-list-3");
+ CHECK(state.nextWeather==stock::nextRefresh(now,false));CHECK(!state.forceWeather);
+ // Short press: the chart page asks for the first code only.
+ gpio=true;input=button::Event::Short;connections={wifi::ConnectStatus::Connected};run();
+ CHECK(state.page==uint8_t(Page::StockChart));CHECK(stockFetches==2&&stockSeries==1);CHECK(pages.back()=="stock-chart");
+}
+
+TEST(app_stock_failure_keeps_picture_and_backs_off) {
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::StockChart)};state.page=uint8_t(Page::StockChart);stockOk=false;
+ connections={wifi::ConnectStatus::Connected};
+ run();
+ CHECK(stockFetches==1&&pages.empty());CHECK(state.weather.failureCount==1);
+ CHECK(state.nextWeather==stock::nextRefresh(now,false));
+ // Forced again a minute later, still inside the backoff: no radio.
+ now+=60;state.forceWeather=true;run();
+ CHECK(connects==1&&stockFetches==1);
+}
+
+TEST(app_removed_page_falls_back_to_first_enabled) {
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::Calendar),uint8_t(Page::Weather)};state.page=uint8_t(Page::StockList);state.lastNtpSync=now;
+ run();
+ CHECK(state.page==uint8_t(Page::Calendar));CHECK(pages.back()=="calendar");CHECK(connects==0);
+}
+
+TEST(app_cold_boot_starts_at_first_configured_page) {
+ using namespace appfake;init();valid=false;reset=power::Wake::PowerOn;
+ cfg.pages={uint8_t(Page::Calendar),uint8_t(Page::Weather)};connections={wifi::ConnectStatus::Connected};
+ run();
+ CHECK(state.page==uint8_t(Page::Calendar));CHECK(pages.back()=="calendar");CHECK(fetches==0);
 }

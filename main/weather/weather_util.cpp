@@ -97,7 +97,7 @@ std::string weekday(const std::string& iso) {
   return names[(y + y / 4 - y / 100 + y / 400 + table[m - 1] + d) % 7];
 }
 
-bool lunarDate(const std::string& iso, std::string& out) {
+bool lunarParts(const std::string& iso, LunarParts& parts) {
   int year = 0, month = 0, day = 0;
   if (!parseIsoDate(iso, year, month, day)) return false;
   int32_t offset = -24;  // 2020-01-25 is lunar 2020-01-01
@@ -137,19 +137,33 @@ bool lunarDate(const std::string& iso, std::string& out) {
       lunarMonth = sequence - 1;
     }
   }
+  parts = {lunarYear, lunarMonth, static_cast<int>(offset + 1), isLeap};
+  return true;
+}
+
+bool lunarDate(const std::string& iso, std::string& out) {
+  LunarParts p;
+  if (!lunarParts(iso, p)) return false;
   static const char* const stems[] = {"甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"};
   static const char* const branches[] = {"子鼠", "丑牛", "寅虎", "卯兔", "辰龙", "巳蛇",
                                          "午马", "未羊", "申猴", "酉鸡", "戌狗", "亥猪"};
+  out = stems[(p.year - 4) % 10];
+  out += branches[(p.year - 4) % 12];
+  out += "年";
+  out += lunarMonthDay(p);
+  return true;
+}
+
+std::string lunarMonthDay(const LunarParts& p) {
   static const char* const months[] = {"正", "二", "三", "四", "五", "六",
                                        "七", "八", "九", "十", "冬", "腊"};
-  out = stems[(lunarYear - 4) % 10];
-  out += branches[(lunarYear - 4) % 12];
-  out += "年";
-  if (isLeap) out += "闰";
-  out += months[lunarMonth - 1];
+  std::string out;
+  if (p.month < 1 || p.month > 12 || p.day < 1 || p.day > 30) return out;
+  if (p.leap) out += "闰";
+  out += months[p.month - 1];
   out += "月";
-  appendLunarDay(out, offset + 1);
-  return true;
+  appendLunarDay(out, p.day);
+  return out;
 }
 
 bool isShortMessage(const char* text) {

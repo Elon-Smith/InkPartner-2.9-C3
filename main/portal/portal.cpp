@@ -95,6 +95,13 @@ cJSON* configJson(const Draft& draft) {
   cJSON_AddNumberToObject(doc, "showtime", c.showTime);
   cJSON_AddNumberToObject(doc, "interval_minutes", c.sleepMinutes);
   cJSON_AddNumberToObject(doc, "start", c.startHour); cJSON_AddNumberToObject(doc, "end", c.endHour);
+  // Same spelling as config.json ("weather,calendar,chart,list", "sh000001,...").
+  static const char* const names[] = {"weather", "calendar", "chart", "list"};
+  std::string pages, stocks;
+  for (uint8_t p : c.pages) if (p < 4) { if (!pages.empty()) pages += ','; pages += names[p]; }
+  for (const auto& code : c.stocks) { if (!stocks.empty()) stocks += ','; stocks += code; }
+  cJSON_AddStringToObject(doc, "pages", pages.c_str());
+  cJSON_AddStringToObject(doc, "stocks", stocks.c_str());
   return doc;
 }
 esp_err_t root(httpd_req_t* req) {

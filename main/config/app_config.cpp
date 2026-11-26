@@ -8,6 +8,7 @@
 
 #include "cJSON.h"
 #include "config/validate.h"
+#include "stock/stock.h"
 #include "weather/weather_parse.h"
 
 namespace {
@@ -83,6 +84,37 @@ uint32_t AppConfig::weatherHash() const {
 
 namespace config {
 
+namespace {
+const char* const kPageNames[kPageCount] = {"weather", "calendar", "chart", "list"};
+}
+
+const char* pageName(uint8_t page) { return page < kPageCount ? kPageNames[page] : ""; }
+
+bool parsePages(const std::string& text, std::vector<uint8_t>& out) {
+  std::vector<uint8_t> pages;
+  size_t start = 0;
+  if (text.size() > 64) return false;
+  for (size_t i = 0; i <= text.size(); ++i) {
+    if (i < text.size() && text[i] != ',') continue;
+    const std::string name = text.substr(start, i - start);
+    start = i + 1;
+    uint8_t page = kPageCount;
+    for (uint8_t p = 0; p < kPageCount; ++p) if (name == kPageNames[p]) page = p;
+    if (page == kPageCount) return false;
+    for (uint8_t existing : pages) if (existing == page) return false;
+    pages.push_back(page);
+  }
+  if (pages.empty()) return false;
+  out = pages;
+  return true;
+}
+
+std::string joinPages(const std::vector<uint8_t>& pages) {
+  std::string out;
+  for (uint8_t p : pages) { if (!out.empty()) out += ','; out += pageName(p); }
+  return out;
+}
+
 bool modelForType(const std::string& type, uint8_t& model) {
   if (type == "epd2in9d") model = 10;
   else if (type == "wx29") model = 0;
@@ -138,6 +170,10 @@ bool parse(const char* json, size_t length, AppConfig& out) {
     if (!c.locationAuto && !weather::validAreaId(c.locationId)) return false;
   }
   if (c.locationName.size() > 96) return false;
+  const cJSON* pages = cJSON_GetObjectItemCaseSensitive(doc, "pages");
+  if (pages && (!cJSON_IsString(pages) || !parsePages(pages->valuestring, c.pages))) return false;
+  const cJSON* stocks = cJSON_GetObjectItemCaseSensitive(doc, "stocks");
+  if (stocks && (!cJSON_IsString(stocks) || !stock::parseCodes(stocks->valuestring, c.stocks))) return false;
   out = c;
   return true;
 }
@@ -160,6 +196,8 @@ std::string serialize(const AppConfig& c) {
   cJSON_AddBoolToObject(doc, "location_auto", c.locationAuto);
   cJSON_AddStringToObject(doc, "location_id", c.locationId.c_str());
   cJSON_AddStringToObject(doc, "location_name", c.locationName.c_str());
+  cJSON_AddStringToObject(doc, "pages", joinPages(c.pages).c_str());
+  cJSON_AddStringToObject(doc, "stocks", stock::joinCodes(c.stocks).c_str());
   char* text = cJSON_PrintUnformatted(doc);
   std::string result = text ? text : "";
   cJSON_free(text);

@@ -4,6 +4,7 @@
 #include <memory>
 #include "cJSON.h"
 #include "config/validate.h"
+#include "stock/stock.h"
 #include "weather/weather_parse.h"
 namespace portal {
 namespace {
@@ -33,7 +34,7 @@ bool applyPatch(const std::string& json, Draft& draft, std::string& error) {
   cJSON_ArrayForEach(item, doc) {
     bool known = false;
     for (const char* name : {"wifi_ssid", "password", "open_network", "invalidate_network", "location_auto", "location_id", "location_name",
-                             "screen", "showtime", "interval_minutes", "start", "end"})
+                             "screen", "showtime", "interval_minutes", "start", "end", "pages", "stocks"})
       if (item->string && !strcmp(name, item->string)) known = true;
     if (!known) return false;
     for (const cJSON* prior = doc->child; prior != item; prior = prior->next)
@@ -75,6 +76,14 @@ bool applyPatch(const std::string& json, Draft& draft, std::string& error) {
     }
     if (next.locationName.size() > 96) return false;
     next.city.clear(); next.legacyLocation = false;
+  }
+  std::string pages, stocks;
+  if (!value(doc, "pages", pages) || !value(doc, "stocks", stocks)) return false;
+  if (cJSON_HasObjectItem(doc, "pages") && !config::parsePages(pages, next.pages)) {
+    error = "请至少选择一个显示页面"; return false;
+  }
+  if (cJSON_HasObjectItem(doc, "stocks") && !stock::parseCodes(stocks, next.stocks)) {
+    error = "股票代码格式如 sh600519、sz000001，最多 5 个"; return false;
   }
   int show = next.showTime, interval = next.sleepMinutes, start = next.startHour, end = next.endHour;
   if (!number(doc, "showtime", show, 0, 1) || !number(doc, "interval_minutes", interval, 30, 240) ||

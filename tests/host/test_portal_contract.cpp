@@ -169,6 +169,26 @@ TEST(portal_contract_page_flow_saves_v4_without_exposing_password) {
   CHECK(!std::filesystem::exists(audit::dir() + "/config.bak"));
 }
 
+TEST(portal_contract_pages_and_stock_codes_are_saved_in_order) {
+  audit::reset();
+  AppConfig saved; saved.wifiSsid = "Home"; saved.wifiPassword = "correct-horse"; saved.locationAuto = true;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] {
+    CHECK(call("/api/v1/config", HTTP_GET).body.find("\"pages\":\"weather\"") != std::string::npos);
+    CHECK(call("/api/v1/config", HTTP_POST, R"({"pages":"calendar,calendar"})").status == "400 Bad Request");
+    CHECK(call("/api/v1/config", HTTP_POST, R"({"stocks":"600519"})").status == "400 Bad Request");
+    const auto ok = call("/api/v1/config", HTTP_POST, R"({"pages":"list,weather,calendar","stocks":"SH600519, sz000001"})");
+    CHECK(ok.status == "200 OK");
+    CHECK(ok.body.find("\"pages\":\"list,weather,calendar\"") != std::string::npos);
+    CHECK(ok.body.find("\"stocks\":\"sh600519,sz000001\"") != std::string::npos);
+    CHECK(call("/api/v1/finish", HTTP_POST).status == "200 OK");
+  });
+  CHECK(audit::run(saved, true) == portal::Exit::Saved);
+  const auto json = audit::read("config.json");
+  CHECK(json.find("\"pages\":\"list,weather,calendar\"") != std::string::npos);
+  CHECK(json.find("\"stocks\":\"sh600519,sz000001\"") != std::string::npos);
+}
+
 TEST(portal_contract_save_failure_keeps_window_and_reports_500) {
   audit::reset();
   AppConfig saved; saved.wifiSsid = "Home"; saved.wifiPassword = "correct-horse";

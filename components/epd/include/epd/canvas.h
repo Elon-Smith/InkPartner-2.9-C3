@@ -31,6 +31,9 @@ public:
   // Measure Text12 with the same glyph advances/wrapping as drawText, without
   // changing canvas state. Reject missing glyphs and text beyond the box.
   bool fitsText12(int16_t x, int16_t y, const char* utf8, uint8_t lines = 2) const;
+  // Advance of `utf8` in the current font at scale 1, matching drawText on one
+  // line (proportional Latin, fixed-width CJK). Used to right-align and center.
+  int16_t measureText(const char* utf8) const;
   // One glyph of the current font by its code point / icon index.
   void drawGlyph(int16_t x, int16_t y, uint16_t code);
   // Bitmap in the same column-major format as glyphs.

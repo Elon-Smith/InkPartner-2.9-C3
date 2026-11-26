@@ -3,6 +3,12 @@
 // Loads legacy v1-v3 settings and writes v4 without provider credentials.
 #include <cstdint>
 #include <string>
+#include <vector>
+
+// Screen pages, in the order the user enabled them; a short press shows the
+// next one. Values are stored in RTC memory and must stay stable.
+enum class Page : uint8_t { Weather = 0, Calendar = 1, StockChart = 2, StockList = 3 };
+constexpr uint8_t kPageCount = 4;
 
 struct AppConfig {
   std::string wifiSsid;
@@ -20,6 +26,9 @@ struct AppConfig {
   bool legacyLocation = false;
   std::string locationId;
   std::string locationName;
+  // v4 additions (optional keys): enabled pages and stock codes.
+  std::vector<uint8_t> pages{static_cast<uint8_t>(Page::Weather)};
+  std::vector<std::string> stocks{"sh000001"};
 
   bool weatherReady() const;   // a location can be resolved
   uint32_t weatherHash() const;  // identity of source/mode/area for backoff
@@ -29,6 +38,11 @@ namespace config {
 
 // Maps "epd2in9d"/"wx29" to the model index; false for any other panel.
 bool modelForType(const std::string& type, uint8_t& model);
+
+// "weather,calendar,chart,list": 1..4 distinct known names, order kept.
+bool parsePages(const std::string& text, std::vector<uint8_t>& out);
+std::string joinPages(const std::vector<uint8_t>& pages);
+const char* pageName(uint8_t page);
 
 // Parses and validates a config.json document.
 bool parse(const char* json, size_t length, AppConfig& out);

@@ -6,7 +6,7 @@
 namespace retained {
 namespace {
 
-constexpr uint32_t kVersion = 0x52455436;  // "RET6"; includes battery bar hysteresis
+constexpr uint32_t kVersion = 0x52455437;  // "RET7"; adds the current page
 
 struct Slot {
   uint32_t version;
