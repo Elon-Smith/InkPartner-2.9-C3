@@ -2,6 +2,9 @@
 #include "board/power.h"
 #include "board/button.h"
 #include "board/retained.h"
+#include "board/backstop.h"
+#include "board/board.h"
+#include "board/health.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -17,6 +20,8 @@ std::array<int,16> sleepSel{},wakeLevel{},intrType{},selDuring{};
 bool gpioWake=false,gpioWakeDuring=false;int lightCalls=0,sleepResult=0,wakePinDuring=-1,wakeLevelDuring=-1;uint64_t timerDuring=0;
 bool savedRelease=false;
 int saved=0,stops=0;
+uint32_t backstopMs=0;int backstopArms=0,backstopDisarms=0;  // RTC watchdog (board/backstop.h)
+void (*timerCallback)(void*)=nullptr;                        // the wake watchdog's callback
 esp_deepsleep_gpio_wake_up_mode_t gpioMode;
 esp_sleep_wakeup_cause_t wake=ESP_SLEEP_WAKEUP_UNDEFINED;
 uint32_t extraWakeMask=0;
@@ -47,7 +52,8 @@ int esp_light_sleep_start(){using namespace fakepower;++lightCalls;timerDuring=t
  return sleepResult;}
 void vTaskDelay(unsigned ms){fakepower::now+=ms;}
 int64_t esp_timer_get_time(){return fakepower::now*1000;}
-int esp_timer_create(const esp_timer_create_args_t*,esp_timer_handle_t* h){*h=reinterpret_cast<void*>(1);return 0;}
+int esp_timer_create(const esp_timer_create_args_t* a,esp_timer_handle_t* h){fakepower::timerCallback=a->callback;*h=reinterpret_cast<void*>(1);return 0;}
+namespace backstop {void arm(uint32_t ms){fakepower::backstopMs=ms;++fakepower::backstopArms;}void disarm(){++fakepower::backstopDisarms;}}
 int esp_timer_stop(esp_timer_handle_t){return 0;}int esp_timer_start_once(esp_timer_handle_t,uint64_t){return 0;}
 int esp_wifi_stop(){++fakepower::stops;return 0;}
 esp_reset_reason_t esp_reset_reason(){return fakepower::reset;}
@@ -127,4 +133,32 @@ TEST(power_light_sleep_api_error_disables_until_next_boot) {
  sleepResult=0;CHECK(!power::lightSleep(20,3,true));CHECK(lightCalls==1);  // caller keeps normal waits
  for(int pin:{4,5,6,7,10}){CHECK(sleepSel[pin]==1);}
  power::begin();CHECK(power::lightSleep(20,3,true));CHECK(lightCalls==2);
+}
+
+TEST(power_brownout_is_its_own_wake_class) {
+ using namespace fakepower;init();
+ reset=ESP_RST_BROWNOUT;CHECK(power::wakeReason()==power::Wake::Brownout);CHECK(!power::resetWasWatchdog());
+ reset=ESP_RST_WDT;CHECK(power::wakeReason()==power::Wake::Abnormal&&power::resetWasWatchdog());
+ reset=ESP_RST_INT_WDT;CHECK(power::resetWasWatchdog());
+ reset=ESP_RST_PANIC;CHECK(power::wakeReason()==power::Wake::Abnormal&&!power::resetWasWatchdog());
+ reset=ESP_RST_POWERON;CHECK(power::wakeReason()==power::Wake::PowerOn);
+ reset=ESP_RST_DEEPSLEEP;CHECK(power::wakeReason()==power::Wake::DeepSleep);
+}
+TEST(power_wake_watchdog_hands_over_without_wifi_or_spi_calls) {
+ using namespace fakepower;init();health::begin(true);backstopArms=backstopDisarms=0;
+ power::armWatchdog(75000);
+ // The RTC watchdog backs the software timer up a little later.
+ CHECK(backstopArms==1&&backstopMs==75000+15000+75000/16);CHECK(timerCallback!=nullptr);
+ bool slept=false;try{timerCallback(nullptr);}catch(Sleep&){slept=true;}
+ CHECK(slept);CHECK(stops==0);                      // no esp_wifi_stop from the timer task
+ CHECK(timer==1000000&&mask==0);                    // one second, timer only
+ CHECK(holds[board::kEpdCs]==1&&holds[board::kEpdRst]==1&&levels[board::kEpdCs]==1);  // pins held as they are
+ CHECK(saved==1&&state.forceWeather);CHECK(backstopDisarms==1);
+ CHECK(health::takePending()==health::Fault::WakeTimeout);
+}
+TEST(power_every_deep_sleep_disarms_the_backstop) {
+ using namespace fakepower;init();backstopDisarms=0;
+ try{power::deepSleep(60);}catch(Sleep&){}CHECK(backstopDisarms==1);
+ try{power::deepSleepButton();}catch(Sleep&){}CHECK(backstopDisarms==2);
+ try{power::deepSleepShipping();}catch(Sleep&){}CHECK(backstopDisarms==3);
 }

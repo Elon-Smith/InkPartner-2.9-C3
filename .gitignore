@@ -1,6 +1,7 @@
 /.build/
 /.dev-flow/
 /build/
+/build-bench/
 /managed_components/
 /sdkconfig
 /sdkconfig.old
@@ -11,3 +12,4 @@ __pycache__/
 /.pytest_cache/
 /tmp/
 *.py[cod]
+/dist/

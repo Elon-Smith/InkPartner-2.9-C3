@@ -25,6 +25,24 @@
 
 `sdkconfig.defaults` 是配置的唯一来源（`sdkconfig` 由构建生成，不提交）。修改默认值后删除 `sdkconfig` 再构建。项目选项在 menuconfig 的 “Weather station” 菜单：诊断日志、时区、引脚、两款屏幕的 SPI 时钟（2.9D 默认 1 MHz，即 Board1 实测值）。
 
+### 一条命令的检查（不接设备）
+
+```powershell
+./tools/check.ps1 -Cxx C:\path\to\g++.exe
+```
+
+依次做：发布版构建、主机测试、工具的 Python 测试，并确认 `tests/golden` 没有改动。它不打开串口，也不代替实屏、联网和功耗验收。
+
+### 台架构建（不是发布版）
+
+```powershell
+./tools/build.ps1 -Bench trace              # 每次入睡前多输出一行 IP29_WAKE，产物在 build-bench/trace/
+./tools/build.ps1 -Bench inject -Inject 1   # 烧录后的第一次定时唤醒时制造一次故障，产物在 build-bench/inject1/
+./tools/flash_app.ps1 -Port COM23 -BuildDir build-bench/trace   # 只写 0x10000
+```
+
+台架构建有自己的目录和 `sdkconfig`，不会影响 `build/` 里的发布配置；`build.ps1` 在发布构建结束时会检查没有带上这两个选项。`-Inject` 的取值：1 主任务不结束（验证唤醒看门狗），2 定时器任务也卡住（验证 RTC 看门狗），3 直接崩溃，4 屏幕通电时崩溃，5 显示低电量提示页。每个取值只触发一次（记在 NVS 里）。`IP29_WAKE/1` 的字段：`cause`（cold/timer/button/abnormal/brownout）、`path`（clock/weather/local/stock/portal/fault/lowbat）、`awake_ms`、`radio_ms`、`conn_ms`、`result`、`mv`、`heap_min`、`stack_min`、`sleep_s`。
+
 ## 烧录
 
 ### 可视化一键烧录（Windows）
@@ -112,6 +130,59 @@ Windows 量产烧录软件、首装包管理及安装包已按用户要求移除
 
 固件识别 `factory.pending` / `factory.sleeping` 标志，提供品牌休眠及 IO0 首次启用行为；标志只由快捷烧录的出货模式写入。除快捷烧录的整片重装外，未经明确要求，不写 LittleFS、不擦除 NVS、不格式化资源区。
 
+## 自定义页预览与 WorkBuddy 技能包（2026-12-01）
+
+技能包（`skill/inkpartner-29/`、`tools/package_skill.py`、`tools/test_skill_scripts.py`）随硬件提供，不在公开仓库中。没有这个目录时，`host_tests.ps1` 跳过技能模板的渲染测试，`check.ps1` 跳过技能脚本测试，其余不受影响；本节的命令需要有该目录。
+
+自定义页只写在 `main/custom/**`，接口见 `main/kit/kit.h` 与 `skill/inkpartner-29/references/page-api.md`。
+技能脚本用 Python（不依赖 PowerShell 7），在任一工作区上运行：
+
+```powershell
+$env:IP29_WORKSPACE = (Get-Location).Path; $env:IP29_HOME = "$PWD/build/skill-acceptance/home"
+python skill/inkpartner-29/scripts/pages.py add --template countdown --slug demo   # 从模板加页面
+python skill/inkpartner-29/scripts/preview.py --time 2026-12-24T08:00             # build/preview/*.png
+python skill/inkpartner-29/scripts/build.py                                       # IDF 编译并存档到 $IP29_HOME/history
+python skill/inkpartner-29/scripts/flash.py --port COM23                          # 只写 0x10000
+```
+
+开发仓库的 `main/custom` 必须保持出厂状态（只含 `pages.def`、`settings.h`、`weather_footer.cpp`、`fonts.json` 与两个 README），试验请复制到别的工作区。
+预览程序 `tools/preview/preview_main.cpp` 只编译 canvas、kit、custom、布局和 qrcode，不需要 IDF 或 cJSON，但需要一次 IDF 构建生成的 `managed_components/`。
+
+```powershell
+python -m unittest discover -s tools -p test_skill_scripts.py -v   # 脚本测试（假 esptool，不接设备）
+python tools/package_skill.py                                       # dist/ 下的技能包与工作区包
+```
+
+工作区包含完整 GPL-3.0 源码、`assets/fs` 字库、`assets/factory/fonts`（OFL）、`managed_components` 与 `.ip29/base_manifest.json`，
+`build.py` 据此拒绝构建改动过 `main/custom/**` 以外文件的工作区。发布前检查见 `skill/inkpartner-29/references/release-checklist.md`
+（`scripts/env_manifest.json` 的下载校验值尚未固定）。固件版本取自根目录 `version.txt`；源码变化后快捷烧录包需重新 `prepare_quick_flash.ps1`。
+
+## 长时间记录：串口与电量（2026-12-01）
+
+串口（不复位设备，掉线自动重连）：
+
+```powershell
+python tools/serial_soak.py record --port COM23 --out build/soak/run1.log --hours 10
+python tools/serial_soak.py summary build/soak/run1.log
+```
+
+汇总给出各类复位的次数、相邻唤醒超过 90 秒的次数、异常文字（看门狗、崩溃、故障休眠）、出现最多的警告，以及带 `IP29_WAKE` 的构建里各路径的清醒时间和射频时间。
+
+电量（合宙 IoT Power CC 表，不开 PowerAnalyzer 界面）：
+
+```powershell
+$py = 'C:\Users\<你>\AppData\Local\Programs\Python\Python311\python.exe'   # 64 位 Python
+& $py tools/power/iot_power_capture.py --dll D:\path\iot_parser.dll --list
+& $py tools/power/iot_power_capture.py --dll D:\path\iot_parser.dll --seconds 28800 --out build/power/run1/capture --wave
+& $py tools/power/analyze_capture.py build/power/run1/capture
+```
+
+- 通过软件附带的 `iot_parser.dll` 直接读 USB 数据，只读，不调压、不控制供电。仪表同一时间只允许一个客户端，先让 PowerAnalyzer 断开或退出。
+- 长时间采集由一个不加载 DLL 的主进程看管：采集子进程中途出错（USB 断开、读数异常、DLL 崩溃）就记下缺口并重新开一段，直到时间到或出现 `<前缀>.stop` 文件。结束时的 `Complete` 行报告有效采样时长、段数、缺口和丢包；累计电量只对实际采到的时间成立。
+- 每 80 ms 一行统计，另存“活动事件”表（8 ms 均值超过 3 mA 的连续区间，即一次唤醒）和可选的 1 ms 均值波形。电压的最小值按 1 ms / 8 ms 均值取，单个采样点上有仪表换量程的毛刺，不代表供电跌落。
+- 分析脚本按波形把事件分为分钟局刷、无联网全刷、联网三类（峰值超过 150 mA 视为联网），给出底电流和各类每天的电量，口径与 `docs/validation/WAKE-POWER-2026-11-11.md` 相同。深睡的判定用“80 ms 均值接近中位数”，不能用峰值：DC-DC 以十几毫安的短脉冲补电，单点峰值一直很高。
+- 设备插着 USB 时由 USB 供电，仪表上的电流没有意义，所以串口记录和电量采集不能同时做。
+
 ## 主机测试
 
 ```powershell
@@ -129,6 +200,9 @@ Windows 量产烧录软件、首装包管理及安装包已按用户要求移除
 - 2.9D ControllerDefault 电源策略的 1440 次分钟布局模拟，确认不发送固定电源/VCOM覆盖、原差分 LUT/PLL仍加载，保留帧一致且维护全刷计数不变；
 - 原固件保存的 `config.json` 解析（含 v1/v2/v3→v4 迁移）、备份回退、免密钥天气解析、农历、退避、草稿失效和完成条件、DNS 报文。
 
+- 手机设置的四个内置页（2026-12-01）：旧固件可读的配置写法（`pages` / `page_order`）、各字段的上限与中文提示、每种情况的渲染（含照片、农历、当天与过期），以及全部 494 联内置诗句用真实字库渲染时无缺字、无截断；
+- 股票页保存画面（`frame_cache`）：只在同一页面、同一标识、未到下次刷新时间时复用；损坏或截短的文件被拒绝。
+
 主机测试不能代替实屏、联网与功耗验收。
 
 新闻测试使用真实 RSS 解析、font12 字宽测量和 RTC 校验，覆盖分块输入、CDATA/XML 实体、长标题跳过、时区/过期、304、缓存失败回退及取消。应用流程验证分钟唤醒不请求新闻，新闻只在成功天气或配网完成后请求；HTTP Date 校时在新闻下载前应用，避免多出的下载时间造成时钟回退。
@@ -141,7 +215,7 @@ Windows 量产烧录软件、首装包管理及安装包已按用户要求移除
 
 预览中的天气字段是排版测试样本，新闻标题来自输入 RSS；该工具不访问网络或设备。
 
-另有独立主机可执行文件：`station_tests.exe` 编译真实 `station_attempt.cpp`，模拟 IDF 扫描、认证与 DHCP 事件；`power_tests.exe` 编译真实 `power.cpp`，验证定时器加 GPIO 双唤醒、仅 GPIO 睡眠、长按松手和上下拉；`app_tests.exe` 直接运行真实 `app_main.cpp`，注入网络/屏幕/睡眠边界，检查连续唤醒、配网超时、互联网/FS/BUSY 故障和按键恢复。`clock_tests.exe` 同样运行真实 `app_main.cpp`，让取天气和全刷消耗时间，检查全刷跨过分钟边界后 1 秒内更正时钟，而不是保留上一分钟。`contract_tests.exe` 按页面调用顺序运行真实配网处理器、草稿规则与配置保存（不回传密码、手机校时规则、完成前天气过期、旧接口）；`weather_tests.exe` 运行真实 `weather.cpp`，检查 404/302 地区失效、限流与临时故障的分类。断网截止时间、跨日重试、失时时钟页与内嵌休眠字形也在主机测试内。
+另有独立主机可执行文件：`station_tests.exe` 编译真实 `station_attempt.cpp`，模拟 IDF 扫描、认证与 DHCP 事件；`power_tests.exe` 编译真实 `power.cpp`，验证定时器加 GPIO 双唤醒、仅 GPIO 睡眠、长按松手和上下拉；`app_tests.exe` 直接运行真实 `app_main.cpp`，注入网络/屏幕/睡眠边界，检查连续唤醒、配网超时、互联网/FS/BUSY 故障和按键恢复，以及即时切页（短按回到天气页重画快照、本地页先画后校时、切到股票页直接显示保存的画面且过了刷新点重新下载）。`clock_tests.exe` 同样运行真实 `app_main.cpp`，让取天气和全刷消耗时间，检查全刷跨过分钟边界后 1 秒内更正时钟，而不是保留上一分钟。`contract_tests.exe` 按页面调用顺序运行真实配网处理器、草稿规则与配置保存（不回传密码、手机校时规则、完成前天气过期、旧接口，以及页面内容、设备端预览和照片的保存与删除）；`weather_tests.exe` 运行真实 `weather.cpp`，检查 404/302 地区失效、限流与临时故障的分类。断网截止时间、跨日重试、失时时钟页与内嵌休眠字形也在主机测试内。
 
 ### 日用省电选项
 
@@ -150,6 +224,17 @@ Windows 量产烧录软件、首装包管理及安装包已按用户要求移除
 `WEATHER_EPD_LIGHT_SLEEP=y`（默认）：2.9D 刷屏 BUSY 等待和 ≥10 ms 固定延时中 MCU 轻睡，仅在 Wi-Fi 未启动时使用；关闭后恢复原轮询等待，用于 A/B 功耗测量。`BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y`：深睡唤醒不重新校验整个应用镜像（会保留 16 字节 RTC 内存），因此改动该项后必须连同引导程序一起烧录（`flash.ps1` 会写 0x0）。前提是不启用安全启动、不做 OTA 分区切换。
 
 `ESP_SLEEP_GPIO_ENABLE_INTERNAL_RESISTORS` 必须关闭：GPIO0 无外部上拉，等待松手时使用 HIGH 唤醒，但仍须保留内部上拉；IDF 默认自动电阻逻辑会改成下拉。构建对此有检查，`sdkconfig.defaults` 已给出正确值。更改默认配置后必须核对 `build/config/sdkconfig.h`，旧 `sdkconfig` 不会自动采用所有新默认值。
+
+## 配网页面本地模拟（2026-12-01）
+
+不接设备也能在电脑浏览器里打开配网页，用来改页面文案和样式：
+
+```powershell
+$env:WEATHER_HOST_CXX = 'C:\path	o\g++.exe'
+python tools/portal_mock/server.py --port 8765    # 浏览器打开 http://localhost:8765
+```
+
+`server.py` 提供 `main/portal/index.html` 和模拟的 `/api/v1`（Wi-Fi 与天气立即成功）。页面预览由真实的绘制代码生成：脚本用主机 g++ 编译 `tools/portal_mock/feature_render.cpp`，需要 IDF 自带的 cJSON（`$IDF_PATH` 或 `C:/esp/v5.5.5/esp-idf`）。在 Claude 桌面应用里可用 `.claude/launch.json` 的 `portal-mock` 配置启动。它不替代真实设备上的热点、TLS 和保存流程。
 
 ## 配网页面浏览器测试
 
@@ -164,7 +249,7 @@ node tools/test_portal_ui.cjs
 
 主任务栈为 16 KB（`sdkconfig.defaults`）：配网会话、天气 TLS 与新闻请求都在主任务上，不要调回 10 KB。
 
-QR 依赖固定为 espressif/qrcode 0.2.0；第一次主机测试前需 IDF 构建下载依赖。构建使用完整 CA 证书包，应用仍须小于 0x1B0000。
+QR 依赖固定为 espressif/qrcode 0.2.0；第一次主机测试前需 IDF 构建下载依赖。构建使用完整 CA 证书包，应用仍须小于 0x1B0000（1,769,472 字节）。2026-12-01 加入手机设置页、内置诗句和即时切页后，应用为 1,312,624 字节，占 74.2%；加入异常保护后为 1,316,736 字节，占 74.4%。
 
 ### 即时按键与网络取消回归
 

@@ -21,6 +21,7 @@ public:
 
   uint8_t* buffer() { return frame_; }
   const uint8_t* buffer() const { return frame_; }
+  const char* fontRoot() const { return fontRoot_; }  // directory of the font files
 
   void clear();  // all white
   void setFont(Font font);

@@ -27,6 +27,12 @@ constexpr uint8_t kLutPartial[31] = {
 
 constexpr uint32_t kShortWaitMs = 200;
 constexpr uint32_t kRefreshWaitMs = 8000;
+// After RST is released the controller ignores commands until its own reset
+// has finished; BUSY may not be raised yet at that instant. The reference
+// driver (Waveshare EPD_2IN9 V1) waits 200 ms. Sending the LUT too early left
+// A01 refreshing with no valid waveform: a short "update" that stayed white
+// with ghosting, or no visible change at all (2026-12-01, Board1 COM23).
+constexpr uint32_t kResetSettleMs = 200;
 
 uint8_t windowBuffer[kFrameBytes];
 
@@ -57,6 +63,8 @@ void Wx29Panel::reset() {
   bus_.setReset(false);
   bus_.delayMs(10);
   bus_.setReset(true);
+  bus_.delayMs(kResetSettleMs);
+  waitReady(kShortWaitMs);
   writeTable(kGateVoltage, sizeof(kGateVoltage));
   writeTable(kDriverOutput, sizeof(kDriverOutput));
   writeTable(kSoftStart, sizeof(kSoftStart));

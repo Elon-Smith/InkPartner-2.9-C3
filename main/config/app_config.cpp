@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr size_t kMaxConfigBytes = 2048;
+constexpr size_t kMaxConfigBytes = 8192;  // own quote lines can take about 2 KB
 constexpr uint8_t kHashSchema = 4;
 
 struct JsonDeleter {
@@ -51,11 +51,12 @@ std::string path(const char* dir, const char* name) { return std::string(dir) + 
 bool readFile(const std::string& file, std::string& out) {
   FILE* f = fopen(file.c_str(), "rb");
   if (!f) return false;
-  char buffer[kMaxConfigBytes + 1];
-  const size_t n = fread(buffer, 1, sizeof(buffer), f);
+  std::string buffer(kMaxConfigBytes + 1, ' ');  // heap: the main task stack is 16 KB
+  const size_t n = fread(buffer.data(), 1, buffer.size(), f);
   fclose(f);
   if (n == 0 || n > kMaxConfigBytes) return false;
-  out.assign(buffer, n);
+  buffer.resize(n);
+  out = std::move(buffer);
   return true;
 }
 
@@ -84,12 +85,6 @@ uint32_t AppConfig::weatherHash() const {
 
 namespace config {
 
-namespace {
-const char* const kPageNames[kPageCount] = {"weather", "calendar", "chart", "list"};
-}
-
-const char* pageName(uint8_t page) { return page < kPageCount ? kPageNames[page] : ""; }
-
 bool parsePages(const std::string& text, std::vector<uint8_t>& out) {
   std::vector<uint8_t> pages;
   size_t start = 0;
@@ -99,7 +94,7 @@ bool parsePages(const std::string& text, std::vector<uint8_t>& out) {
     const std::string name = text.substr(start, i - start);
     start = i + 1;
     uint8_t page = kPageCount;
-    for (uint8_t p = 0; p < kPageCount; ++p) if (name == kPageNames[p]) page = p;
+    for (uint8_t p = 0; p < kPageCount; ++p) if (name == pageName(p)) page = p;
     if (page == kPageCount) return false;
     for (uint8_t existing : pages) if (existing == page) return false;
     pages.push_back(page);
@@ -107,6 +102,25 @@ bool parsePages(const std::string& text, std::vector<uint8_t>& out) {
   if (pages.empty()) return false;
   out = pages;
   return true;
+}
+
+void parseSavedPages(const std::string& text, std::vector<uint8_t>& out) {
+  std::vector<uint8_t> pages;
+  size_t start = 0;
+  const size_t length = text.size() > 512 ? 512 : text.size();
+  for (size_t i = 0; i <= length; ++i) {
+    if (i < length && text[i] != ',') continue;
+    const std::string name = text.substr(start, i - start);
+    start = i + 1;
+    for (uint8_t p = 0; p < kPageCount; ++p) {
+      if (name != pageName(p)) continue;
+      bool seen = false;
+      for (uint8_t existing : pages) seen = seen || existing == p;
+      if (!seen) pages.push_back(p);
+    }
+  }
+  if (pages.empty()) pages.push_back(static_cast<uint8_t>(Page::Weather));
+  out = pages;
 }
 
 std::string joinPages(const std::vector<uint8_t>& pages) {
@@ -171,7 +185,22 @@ bool parse(const char* json, size_t length, AppConfig& out) {
   }
   if (c.locationName.size() > 96) return false;
   const cJSON* pages = cJSON_GetObjectItemCaseSensitive(doc, "pages");
-  if (pages && (!cJSON_IsString(pages) || !parsePages(pages->valuestring, c.pages))) return false;
+  // A saved page list never invalidates the whole file (that would reopen
+  // setup): unknown or repeated names are skipped, nothing valid = weather.
+  // "page_order" (2026-12-01) holds every page; "pages" only the legacy ones.
+  const cJSON* order = cJSON_GetObjectItemCaseSensitive(doc, "page_order");
+  if (order && cJSON_IsString(order)) parseSavedPages(order->valuestring, c.pages);
+  else if (pages && cJSON_IsString(pages)) parseSavedPages(pages->valuestring, c.pages);
+  // Phone-set page content: a section that does not validate is dropped alone.
+  std::string ignored;
+  if (const cJSON* s = cJSON_GetObjectItemCaseSensitive(doc, "countdown"))
+    if (!features::parseCountdown(s, c.countdown, ignored)) c.countdown = {};
+  if (const cJSON* s = cJSON_GetObjectItemCaseSensitive(doc, "anniversary"))
+    if (!features::parseAnniversary(s, c.anniversary, ignored)) c.anniversary = {};
+  if (const cJSON* s = cJSON_GetObjectItemCaseSensitive(doc, "card"))
+    if (!features::parseCard(s, c.card, ignored)) c.card = {};
+  if (const cJSON* s = cJSON_GetObjectItemCaseSensitive(doc, "quote"))
+    if (!features::parseQuote(s, c.quote, ignored)) c.quote = {};
   const cJSON* stocks = cJSON_GetObjectItemCaseSensitive(doc, "stocks");
   if (stocks && (!cJSON_IsString(stocks) || !stock::parseCodes(stocks->valuestring, c.stocks))) return false;
   out = c;
@@ -196,8 +225,18 @@ std::string serialize(const AppConfig& c) {
   cJSON_AddBoolToObject(doc, "location_auto", c.locationAuto);
   cJSON_AddStringToObject(doc, "location_id", c.locationId.c_str());
   cJSON_AddStringToObject(doc, "location_name", c.locationName.c_str());
-  cJSON_AddStringToObject(doc, "pages", joinPages(c.pages).c_str());
+  // Earlier firmware (for example a restored factory program) rejects unknown
+  // names in "pages", so it only gets the legacy ones; "page_order" has all.
+  std::vector<uint8_t> legacy;
+  for (uint8_t p : c.pages) if (p < kLegacyPageCount) legacy.push_back(p);
+  if (legacy.empty()) legacy.push_back(static_cast<uint8_t>(Page::Weather));
+  cJSON_AddStringToObject(doc, "pages", joinPages(legacy).c_str());
+  cJSON_AddStringToObject(doc, "page_order", joinPages(c.pages).c_str());
   cJSON_AddStringToObject(doc, "stocks", stock::joinCodes(c.stocks).c_str());
+  cJSON_AddItemToObject(doc, "countdown", features::toJson(c.countdown));
+  cJSON_AddItemToObject(doc, "anniversary", features::toJson(c.anniversary));
+  cJSON_AddItemToObject(doc, "card", features::toJson(c.card));
+  cJSON_AddItemToObject(doc, "quote", features::toJson(c.quote));
   char* text = cJSON_PrintUnformatted(doc);
   std::string result = text ? text : "";
   cJSON_free(text);

@@ -1,0 +1,5 @@
+// Custom pages, one line each, in the order they are shown after (or before)
+// the pages chosen in the phone setup page. The slug must match the first
+// argument of IP29_PAGE in main/custom/pages/<slug>.cpp. At most 16 lines.
+// Example:
+//   IP29_PAGE_ENTRY(kaoyan)

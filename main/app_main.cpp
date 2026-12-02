@@ -7,28 +7,36 @@
 //    filesystem, load /config.json, connect, fetch weather.com.cn, full refresh.
 //  * Portal (three-second hold, or no usable configuration): open access
 //    point and settings page for ten minutes.
-// The configured pages (weather, calendar, stock chart, stock list) take
-// turns on a short press. Only the weather page has the minute clock; the
-// calendar redraws at midnight and the stock pages in trading sessions, all
-// through the same due time (nextWeather) and full-refresh path.
+// The configured pages (weather, calendar, stock chart, stock list) and the
+// custom pages compiled from main/custom (kit/runtime.h) take turns on a short
+// press. Only the weather page has the minute clock; the calendar and custom
+// pages redraw locally on their own schedule (no network beyond a daily NTP),
+// the stock pages in trading sessions, all through the same due time
+// (nextWeather) and full-refresh path.
 #include "sdkconfig.h"
 #if CONFIG_WEATHER_DIAGNOSTICS
 #define LOG_LOCAL_LEVEL ESP_LOG_INFO
 #endif
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #include "board/battery.h"
 #include "board/battery_level.h"
 #include "board/board.h"
 #include "board/button.h"
+#include "board/faultlog.h"
+#include "board/health.h"
 #include "board/power.h"
 #include "board/retained.h"
+#include "board/trace.h"
 #include "calendar/cn_calendar.h"
 #include "config/app_config.h"
 #include "epd/canvas.h"
 #include "epd/panel.h"
 #include "epd/spi_bus.h"
+#include "esp_app_desc.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -44,11 +52,15 @@
 #include "sdkconfig.h"
 #include "stock/stock.h"
 #include "ui/layout.h"
+#include "ui/feature_pages.h"
+#include "ui/frame_cache.h"
 #include "ui/pages.h"
 #include "ui/power_screens.h"
 #include "factory/shipping.h"
 #include "factory/generated.h"
+#include "kit/runtime.h"
 #include "weather/backoff.h"
+#include "weather/snapshot.h"
 #include "weather/weather.h"
 
 namespace {
@@ -59,6 +71,8 @@ constexpr uint32_t kWakeBudgetMs = 75000;
 constexpr uint32_t kPortalTimeoutMs = 10 * 60 * 1000;
 constexpr uint32_t kRecoveryPortalTimeoutMs = 5 * 60 * 1000;
 constexpr uint32_t kFaultSleepSeconds = 3600;
+constexpr uint32_t kLowBatteryCheckSeconds = 6 * 3600;  // voltage only, no radio or panel
+constexpr uint8_t kBrownoutsBeforeStop = 2;
 constexpr uint32_t kNtpTimeoutMs = 3000;
 constexpr uint32_t kNtpIntervalSeconds = 6 * 3600;
 constexpr uint32_t kWeatherOnlyWakeSeconds = 1800;
@@ -158,8 +172,16 @@ uint32_t networkWaitSeconds(uint32_t now) {
   return left > 0 ? static_cast<uint32_t>(left) : 0;
 }
 
-bool pageEnabled(const AppConfig& c, uint8_t page) {
-  for (uint8_t p : c.pages) if (p == page) return true;
+// Pages chosen in the setup page that can be shown (the phone-set pages need
+// their content filled in), plus the compiled custom pages.
+std::vector<uint8_t> pageOrder(const AppConfig& c) {
+  std::vector<uint8_t> ready;
+  for (uint8_t p : c.pages) if (config::pageReady(c, p)) ready.push_back(p);
+  return kit::rotation(ready);
+}
+
+bool pageEnabled(const std::vector<uint8_t>& order, uint8_t page) {
+  for (uint8_t p : order) if (p == page) return true;
   return false;
 }
 
@@ -176,7 +198,8 @@ uint32_t pageHash(const AppConfig& c, uint8_t page) {
 void adoptSettings(const AppConfig& c) {
   RetainedState& s = st();
   s.settingsValid = true;
-  if (!pageEnabled(c, s.page)) s.page = c.pages.empty() ? static_cast<uint8_t>(Page::Weather) : c.pages.front();
+  const auto order = pageOrder(c);
+  if (!pageEnabled(order, s.page)) s.page = order.front();
   s.model = c.epdModel;
   // The minute clock belongs to the weather page only.
   s.showTime = weatherPage() ? c.showTime : 0;
@@ -184,14 +207,22 @@ void adoptSettings(const AppConfig& c) {
   s.endHour = c.endHour;
   s.sleepMinutes = c.sleepMinutes;
   s.weatherHash = pageHash(c, s.page);
+  // Several pages: presses during an update each move one more page.
+  button::setQueueShorts(order.size() >= 2);
 }
 
-// Short press: the next configured page, refreshed right away.
-void advancePage(const AppConfig& c) {
-  if (c.pages.size() < 2) return;
+// Set when a short press moved to another page during this wake: the page is
+// then shown at once from what the device already has where possible.
+bool navigated = false;
+
+// Short press(es): `steps` pages on, refreshed right away.
+void advancePage(const AppConfig& c, size_t steps) {
+  const auto order = pageOrder(c);
+  if (order.size() < 2) return;
+  navigated = true;
   size_t i = 0;
-  while (i < c.pages.size() && c.pages[i] != st().page) ++i;
-  st().page = c.pages[(i + 1) % c.pages.size()];
+  while (i < order.size() && order[i] != st().page) ++i;
+  st().page = order[(i + steps) % order.size()];
   st().forceWeather = true;
   adoptSettings(c);
   ESP_LOGI(TAG, "page: %u", static_cast<unsigned>(st().page));
@@ -237,6 +268,9 @@ uint8_t unconfiguredModel() {
 
 void beginPanel(uint8_t model) {
   const int hz = model == kModel2in9d ? CONFIG_WEATHER_EPD_2IN9D_SPI_HZ : CONFIG_WEATHER_EPD_WX29_SPI_HZ;
+  // Cleared by finishPanel. If this wake dies in between (crash, watchdog,
+  // brownout), the next boot powers the panel off before anything else.
+  health::panelBusy(model);
   ESP_ERROR_CHECK(bus.begin(hz));
   // The MCU light-sleeps through the 2.9D's BUSY waits and long delays
   // instead of polling at 160 MHz (Watchy/GxEPD2 busy-callback strategy).
@@ -244,6 +278,22 @@ void beginPanel(uint8_t model) {
   // keeps its original waits.
   const bool sleepWaits = kEpdLightSleep && model == kModel2in9d && !wifi::running();
   bus.setIdleHook(sleepWaits ? power::lightSleep : nullptr);
+}
+
+// Machine-readable identity for the update tools (no credentials or IDs):
+// firmware version, ELF digest, digest and count of the main/custom pages.
+void printIdentity() {
+  char elf[9] = "";
+  esp_app_get_elf_sha256(elf, sizeof(elf));
+  printf("IP29_ID/1 fw=%s kit=1 elf=%s custom=%s n=%u\n", esp_app_get_description()->version, elf,
+         kit::customHash(), static_cast<unsigned>(kit::customCount()));
+  fflush(stdout);
+}
+// Screen model and page rotation once the configuration is known.
+void printConfigIdentity(const AppConfig* cfg) {
+  if (cfg) printf("IP29_CONFIG/1 screen=%s rotation=%s\n", cfg->epdType.c_str(), kit::rotationLabel(pageOrder(*cfg)).c_str());
+  else printf("IP29_CONFIG/1 screen=none rotation=\n");
+  fflush(stdout);
 }
 
 void factoryEvent(const char* event, const char* detail) {
@@ -299,20 +349,54 @@ void yieldToSetup() {
   power::deepSleep(0);
 }
 
-void wakeTimeout() { st().forceWeather = true; sleepFor(kFaultSleepSeconds); }
-void armWakeBudget(uint32_t ms) { power::armWatchdog(ms, wakeTimeout); }
+// The expiry itself is handled in board/power.cpp without touching the
+// panel or the radio; the next boot finishes the job (see app_main).
+void armWakeBudget(uint32_t ms) { power::armWatchdog(ms); }
 
 [[noreturn]] void faultSleep(const char* reason) {
   ESP_LOGE(TAG, "%s; safe sleep", reason);
+  trace::path("fault");
+  trace::result(reason);
   st().forceWeather = true;
   sleepFor(kFaultSleepSeconds);
 }
 
+battery::Reading supply;
+// Kept where it can be read later over USB (IP29_DIAG on a cold boot).
+void recordFault(health::Fault fault) {
+  faultlog::record(fault, timesync::now(), supply.valid ? supply.millivolts : 0);
+}
+
 // Puts the controller to sleep; a BUSY fault ends the wake with a backoff.
+// Either way one bounded power-off (with a reset after a fault) has run, so
+// the panel is no longer marked as left active.
 void finishPanel(epd::Panel& panel) {
   const bool ok = panel.sleep();
   bus.end();
-  if (!ok) faultSleep("EPD power-off timed out");
+  health::panelIdle();
+  if (!ok) {
+    recordFault(health::Fault::PanelTimeout);
+    faultSleep("EPD power-off timed out");
+  }
+}
+
+// An earlier wake ended without powering the panel off: it may still be
+// mid-refresh with its drive voltages on. Reset the controller and run its
+// bounded power-off. What the glass shows is unknown afterwards, so the
+// retained clock frame is dropped and the page is redrawn in full.
+void recoverPanel(uint8_t model) {
+  ESP_LOGW(TAG, "panel left active by the previous wake; powering it off");
+  beginPanel(model);
+  bus.setReset(false);
+  bus.delayMs(10);
+  bus.setReset(true);
+  bus.delayMs(10);
+  panelFor(model).sleep();
+  if (model == kModel2in9d) panel2in9d.invalidateCache();
+  bus.end();
+  health::panelIdle();
+  st().clockFrameReady = false;
+  st().forceWeather = true;
 }
 
 // Full refresh of the canvas on the configured panel.
@@ -331,6 +415,7 @@ void showFrame(uint8_t model, bool confirmClock) {
     // Machine-readable completion for the local flasher; no credentials/IDs.
     printf("IP29_READY/1 display\n");
     fflush(stdout);
+    health::clearBrownouts();  // the supply carried this wake's work
   }
   st().clockFrameReady = confirmClock && clockTrusted() && !panel.timedOut() &&
       (model != kModel2in9d || panel2in9d.hasClockFrame());
@@ -374,6 +459,9 @@ bool refreshClock(uint32_t now) {
              ok ? "complete" : "FAILED");
     if (panel2in9d.timedOut()) {
       panel2in9d.sleep();
+      bus.end();
+      health::panelIdle();
+      recordFault(health::Fault::PanelTimeout);
       faultSleep("EPD clock refresh timed out");
     }
     finishPanel(panel2in9d);
@@ -389,6 +477,9 @@ bool refreshClock(uint32_t now) {
   ESP_LOGI(TAG, "[EPD CLOCK] %.4s partial", digits);
   if (wx29.timedOut()) {
     wx29.sleep();
+    bus.end();
+    health::panelIdle();
+    recordFault(health::Fault::PanelTimeout);
     faultSleep("EPD clock refresh timed out");
   }
   finishPanel(wx29);
@@ -446,6 +537,7 @@ void waitOfflineRetry(bool updateClock) {
 // Minute wake with the retained settings. Returns only when the weather path
 // must run (weather due, or the clock frame has to be rebuilt).
 void minuteWake() {
+  trace::path("clock");
   RetainedState& s = st();
   const uint32_t now = timesync::now();
   const bool radio = !backoff::weatherBlocked(s.weather, s.weatherHash, true, now);
@@ -485,12 +577,53 @@ void showPortalScreen() {
 
 // Cell voltage, read at most once per wake and before Wi-Fi starts where
 // possible (the radio's load lowers the cell reading).
-battery::Reading supply;
 bool supplySampled = false;
 void sampleSupply() {
   if (supplySampled) return;
   supply = battery::sample();
   supplySampled = true;
+  trace::millivolts(supply.valid ? supply.millivolts : 0);
+}
+
+// Low battery: nothing but a voltage check every few hours and on a press.
+[[noreturn]] void lowBatterySleep() {
+  trace::path("lowbat");
+  bus.end();
+  power::deepSleep(kLowBatteryCheckSeconds);
+}
+
+[[noreturn]] void enterLowBattery() {
+  ESP_LOGW(TAG, "battery low (%u mV): stopped until it is charged", unsigned(supply.millivolts));
+  health::setLowBattery(true);
+  recordFault(health::Fault::LowBattery);
+  st().clockFrameReady = false;
+  ui::drawLowBattery(canvas);
+  showFrame(st().settingsValid ? st().model : unconfiguredModel(), false);
+  lowBatterySleep();
+}
+
+// Returns when the device may use the radio and the panel. Below the stop
+// voltage, or after repeated brownout resets, it shows the notice once and
+// from then on only checks the voltage; a reading that is not a cell voltage
+// never stops it. `onlyIfStopped`: a cheap check for wakes that are not
+// about to use the radio (the minute clock), which then do not sample.
+// True when this call ended a low-battery stop.
+bool supplyGate(bool onlyIfStopped, uint8_t brownouts = 0) {
+  const bool stopped = health::lowBattery();
+  if (!stopped && onlyIfStopped) return false;
+  sampleSupply();
+  if (stopped) {
+    if (battery::tooLow(supply.valid, supply.millivolts, true)) lowBatterySleep();
+    ESP_LOGW(TAG, "battery recovered (%u mV): resuming", unsigned(supply.millivolts));
+    health::setLowBattery(false);
+    health::clearBrownouts();
+    st().forceWeather = true;
+    st().clockFrameReady = false;
+    return true;
+  }
+  if (battery::tooLow(supply.valid, supply.millivolts, false) || brownouts >= kBrownoutsBeforeStop)
+    enterLowBattery();
+  return false;
 }
 // "3987", or the verdict when there is no voltage ("clipped", "error").
 const char* supplyMillivolts(char (&text)[8]) {
@@ -516,6 +649,12 @@ void drawSupplyIcon() {
   fflush(stdout);
 }
 
+// The weather just downloaded, kept for an instant redraw when a short press
+// comes back to the weather page within the update interval.
+void rememberWeather(const AppConfig& cfg, const WeatherData& weather) {
+  snapshot::store(st().shown, weather, timesync::now(), cfg.weatherHash());
+}
+
 void showWeather(const AppConfig& cfg, const WeatherData& weather) {
   const bool withClock = cfg.showTime == 1 && clockTrusted();
   if (withClock) {
@@ -527,16 +666,44 @@ void showWeather(const AppConfig& cfg, const WeatherData& weather) {
   showFrame(cfg.epdModel, withClock);
 }
 
-// Calendar page from the trusted clock; the next refresh is local midnight.
-void showCalendar(const AppConfig& cfg) {
-  ui::drawCalendar(canvas, cal::localDate(timesync::now()));
+// Anniversary photo set on the phone (/fs/photo.bin), or nullptr.
+const uint8_t* loadPhoto(const AppConfig& cfg) {
+  static uint8_t photo[features::kPhotoBytes];
+  if (!cfg.anniversary.photo) return nullptr;
+  char path[32];
+  snprintf(path, sizeof(path), "%s/%s", kFsRoot, features::kPhotoFile);
+  FILE* f = fopen(path, "rb");
+  if (!f) return nullptr;
+  const bool ok = fread(photo, 1, sizeof(photo), f) == sizeof(photo);
+  fclose(f);
+  return ok ? photo : nullptr;
+}
+
+// Calendar, phone-set or custom page from the trusted clock. The calendar
+// and phone-set pages redraw at local midnight; a custom page when its
+// Refresh policy says.
+void showLocal(const AppConfig& cfg) {
+  const uint8_t page = st().page;
+  const bool custom = kit::render(page, canvas, timesync::now(), cfg.epdType.c_str());
+  if (!custom && !ui::drawFeaturePage(canvas, page, cfg, timesync::now(), loadPhoto(cfg)))
+    ui::drawCalendar(canvas, cal::localDate(timesync::now()));
   drawSupplyIcon();
   showFrame(cfg.epdModel, false);
   st().forceWeather = false;
-  st().nextWeather = cal::nextLocalMidnight(timesync::now()) + 5;
+  st().nextWeather = custom ? kit::pageNextRefresh(page, timesync::now()) : cal::nextLocalMidnight(timesync::now()) + 5;
 }
 
 bool stockChartPage() { return st().page == static_cast<uint8_t>(Page::StockChart); }
+
+// Identity of a kept stock picture: the page and its codes (pageHash) and
+// this firmware, since another build may draw the same quotes differently.
+uint32_t pictureHash(const AppConfig& c, uint8_t page) {
+  char elf[9] = "";
+  esp_app_get_elf_sha256(elf, sizeof(elf));
+  uint32_t hash = pageHash(c, page);
+  for (const char* p = elf; *p; ++p) hash = (hash ^ static_cast<uint8_t>(*p)) * 16777619u;
+  return hash;
+}
 
 // Quotes for the current stock page over the connected station; the page is
 // drawn by showStocks after Wi-Fi stops.
@@ -550,10 +717,18 @@ void showStocks(const AppConfig& cfg, const stock::Result& r) {
   const uint32_t now = timesync::now();
   if (stockChartPage()) ui::drawStockChart(canvas, r.quotes.front(), r.series.empty() ? stock::Series{} : r.series.front(), now);
   else ui::drawStockList(canvas, r.quotes, r.series, now);
+  const uint32_t until = stock::nextRefresh(now, stock::marketClosedToday(r.quotes.front().stamp, now));
+  // Kept without the battery icon (redrawn on use) for a press back to this
+  // page before `until`; written after the refresh so it adds no delay.
+  std::unique_ptr<uint8_t[]> picture(new (std::nothrow) uint8_t[epd::kFrameBytes]);
+  if (picture) memcpy(picture.get(), canvas.buffer(), epd::kFrameBytes);
   drawSupplyIcon();
   showFrame(cfg.epdModel, false);
   st().forceWeather = false;
-  st().nextWeather = stock::nextRefresh(now, stock::marketClosedToday(r.quotes.front().stamp, now));
+  st().nextWeather = until;
+  const uint8_t page = st().page;
+  if (!picture || !frame_cache::save(kFsRoot, page, pictureHash(cfg, page), now, until, picture.get(), epd::kFrameBytes))
+    ESP_LOGW(TAG, "stock picture not kept");
 }
 bool fitsNews(void* context, const std::string& text) {
   const auto& cfg = *static_cast<const AppConfig*>(context);
@@ -561,6 +736,16 @@ bool fitsNews(void* context, const std::string& text) {
 }
 void updateNews(const AppConfig& cfg, WeatherData& weather) {
   if (!clockTrusted()) return;
+  // A custom footer (main/custom/weather_footer.cpp) replaces the headline
+  // and its request; text that does not fit keeps the headline.
+  const std::string footer = kit::weatherFooter(timesync::now());
+  if (!footer.empty()) {
+    if (fitsNews(const_cast<AppConfig*>(&cfg), footer)) {
+      weather.message = footer;
+      return;
+    }
+    ESP_LOGW(TAG, "custom footer does not fit; keeping the headline");
+  }
   news::Fits fits{fitsNews, const_cast<AppConfig*>(&cfg)};
   const auto result = news::fetch(st().news, timesync::now(), fits, button::cancellation());
   // Failure is independent of weather/backoff. Cancellation is handled by
@@ -576,13 +761,13 @@ void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
   st().forceWeather = false; st().portalAttempted = false;
   st().setupRequired = false;
   st().nextWeather = timesync::now() + static_cast<uint32_t>(cfg.sleepMinutes) * 60;
-  if (st().page == static_cast<uint8_t>(Page::Calendar)) {
+  if (kit::kindOf(st().page) == kit::PageKind::Local) {
     wifi::stop();
-    if (clockTrusted()) showCalendar(cfg);
+    if (clockTrusted()) showLocal(cfg);
     else { st().forceWeather = true; st().nextWeather = timesync::now(); }
     return;
   }
-  if (!weatherPage()) {
+  if (kit::kindOf(st().page) == kit::PageKind::Stock) {
     // The station is still up: show the first stock page right away.
     const auto quotes = fetchStocks(cfg);
     wifi::stop();
@@ -592,6 +777,7 @@ void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
   }
   WeatherData display = weather;
   updateNews(cfg, display);
+  rememberWeather(cfg, display);
   // The portal HTTP server is already stopped and the settings committed.
   // Stop RF before refreshing so the existing EPD light-sleep path still runs.
   wifi::stop();
@@ -600,6 +786,7 @@ void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
 bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   const auto timeout = recovery ? kRecoveryPortalTimeoutMs : kPortalTimeoutMs;
   recoverySetup = recovery;
+  trace::path("portal");
   setupModel = haveConfig ? cfg.epdModel : unconfiguredModel();
   if (!haveConfig) {
     // A fresh setup page preselects the detected screen model.
@@ -617,11 +804,35 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   return result == portal::Exit::Saved;
 }
 
-// Calendar page: no network unless the clock needs NTP (cold boot, or a day
-// since the last sync). A failed sync with a trusted clock still redraws.
+// Calendar and custom pages: no network unless the clock needs NTP (cold
+// boot, or a day since the last sync). A failed sync with a trusted clock
+// still redraws.
 [[noreturn]] void calendarCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected) {
+  trace::path("local");
   RetainedState& s = st();
   const uint32_t now = timesync::now();
+  // A trusted clock draws the page first, so a press shows it at once; the
+  // daily time sync follows the refresh and redraws only if the day changed.
+  if (clockTrusted() && !alreadyConnected) {
+    s.network = NetworkRetry{};
+    s.offline = {};
+    const uint32_t drawnDay = cal::nextLocalMidnight(timesync::now());
+    showLocal(cfg);
+    if (now - s.lastNtpSync >= kCalendarNtpSeconds) {
+      const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+      yieldToSetup();
+      if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
+      if (connection.connected() &&
+          timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok) {
+        s.timeValid = true;
+        s.lastNtpSync = timesync::now();
+      }
+      yieldToSetup();
+      wifi::stop();
+      if (cal::nextLocalMidnight(timesync::now()) != drawnDay) showLocal(cfg);
+    }
+    sleepUntilNextWake();
+  }
   if (alreadyConnected || !clockTrusted() || now - s.lastNtpSync >= kCalendarNtpSeconds) {
     if (!alreadyConnected) sampleSupply();
     const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
@@ -647,15 +858,29 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   }
   s.network = NetworkRetry{};
   s.offline = {};
-  showCalendar(cfg);
+  showLocal(cfg);
   sleepUntilNextWake();
 }
 
 // Stock pages: quotes on the trading-session schedule with the weather path's
 // connection and NTP / HTTP Date handling; backoff keyed by pageHash.
 [[noreturn]] void stockCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected, bool manualUpdate) {
+  trace::path("stock");
   RetainedState& s = st();
   uint32_t now = timesync::now();
+  // Pressed onto this page before its next refresh slot: the picture kept at
+  // its last refresh is what a download would show now, so it is drawn at
+  // once without the radio.
+  uint32_t until = 0;
+  if (navigated && !alreadyConnected && clockTrusted() &&
+      frame_cache::load(kFsRoot, s.page, pictureHash(cfg, s.page), now, canvas.buffer(), epd::kFrameBytes, until)) {
+    ESP_LOGI(TAG, "stocks: kept picture until %u", static_cast<unsigned>(until));
+    drawSupplyIcon();
+    showFrame(cfg.epdModel, false);
+    s.forceWeather = false;
+    s.nextWeather = until;
+    sleepUntilNextWake();
+  }
   if (backoff::weatherBlocked(s.weather, s.weatherHash, clockTrusted(), now) && !manualUpdate) {
     if (alreadyConnected) wifi::stop();
     ESP_LOGW(TAG, "Stock request deferred by backoff (class %u)", s.weather.failureClass);
@@ -725,9 +950,22 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
                               bool manualRecovery = false, bool manualUpdate = false) {
   button::setContext(button::Context::Updating);
   yieldToSetup();
-  if (st().page == static_cast<uint8_t>(Page::Calendar)) calendarCycle(cfg, firstRun, alreadyConnected);
-  if (!weatherPage()) stockCycle(cfg, firstRun, alreadyConnected, manualUpdate || manualRecovery);
+  trace::path("weather");
+  const kit::PageKind kind = kit::kindOf(st().page);
+  if (kind == kit::PageKind::Local) calendarCycle(cfg, firstRun, alreadyConnected);
+  if (kind == kit::PageKind::Stock) stockCycle(cfg, firstRun, alreadyConnected, manualUpdate || manualRecovery);
   RetainedState& s = st();
+  // Pressed back to the weather page within the update interval: the last
+  // download is still current, so it is shown right away without the radio.
+  WeatherData cached;
+  if (navigated && !alreadyConnected && clockTrusted() &&
+      snapshot::fresh(s.shown, timesync::now(), cfg.weatherHash(), s.sleepMinutes, cal::isoDate(cal::localDate(timesync::now()))) &&
+      snapshot::load(s.shown, cached)) {
+    showWeather(cfg, cached);
+    s.forceWeather = false;
+    s.nextWeather = s.shown.fetchedAt + static_cast<uint32_t>(s.sleepMinutes) * 60U;
+    sleepUntilNextWake();
+  }
   uint32_t now = timesync::now();
 
   const bool blocked = backoff::weatherBlocked(s.weather, s.weatherHash, clockTrusted(), now);
@@ -837,6 +1075,7 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     ESP_LOGI(TAG, "weather: city=%s now=%s %s°C lunar=%s air=%s(%s) message=%s", result.data.city.c_str(),
              result.data.nowText.c_str(), result.data.nowTemp.c_str(), result.data.lunar.c_str(),
              result.data.airQuality.c_str(), result.data.aqi.c_str(), result.data.message.c_str());
+    rememberWeather(cfg, result.data);
     showWeather(cfg, result.data);
     if (!usesDClock() || panel2in9d.hasClockFrame()) s.network = NetworkRetry{};
   } else {
@@ -855,16 +1094,59 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
 
 }  // namespace
 
+#if CONFIG_WEATHER_FAULT_INJECT
+// Bench builds only (tools/build.ps1 refuses them as a release). Provokes one
+// fault on the first timer wake after flashing, to prove the recovery paths
+// on the real board; each kind fires once (remembered in NVS).
+void stuckTimerTask(void*) {
+  for (;;) {}
+}
+void injectFault(bool timerWake) {
+  if (!timerWake || !faultlog::injectOnce(CONFIG_WEATHER_FAULT_INJECT)) return;
+  printf("IP29_INJECT/1 kind=%d\n", CONFIG_WEATHER_FAULT_INJECT);
+  fflush(stdout);
+  const uint8_t model = st().settingsValid ? st().model : unconfiguredModel();
+  switch (CONFIG_WEATHER_FAULT_INJECT) {
+    case 1:  // the main task never finishes: the wake watchdog has to end it
+      for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    case 2: {  // the timer task is stuck as well: only the RTC watchdog is left
+      const esp_timer_create_args_t args = {.callback = stuckTimerTask, .arg = nullptr,
+                                            .dispatch_method = ESP_TIMER_TASK, .name = "inject",
+                                            .skip_unhandled_events = true};
+      esp_timer_handle_t timer = nullptr;
+      esp_timer_create(&args, &timer);
+      esp_timer_start_once(timer, 1000);
+      for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    case 3:
+      abort();
+    case 4:  // crash with the panel powered and mid-session
+      beginPanel(model);
+      panelFor(model).initFull();
+      abort();
+    case 5:
+      sampleSupply();
+      enterLowBattery();
+    default:
+      break;
+  }
+}
+#endif
+
 extern "C" void app_main() {
 #if CONFIG_WEATHER_DIAGNOSTICS
   esp_log_level_set(TAG, ESP_LOG_INFO);
 #endif
   detectedModel = -1;
   supplySampled = false;
+  navigated = false;
   power::begin();
   timesync::applyTimezone();
   const power::Wake wake = power::wakeReason();
   const bool retainedValid = retained::load(wake == power::Wake::DeepSleep);
+  health::begin(wake == power::Wake::PowerOn);
+  // Left by the wake watchdog one second ago (see power::armWatchdog).
+  const health::Fault pending = health::takePending();
   RetainedState& s = st();
   if (!retainedValid) s.page = kPageCount;  // a fresh start shows the first configured page
   ESP_LOGI(TAG, "boot: reset=%s retained=%d settings=%d clock=%d", power::resetReasonName(), retainedValid,
@@ -876,11 +1158,15 @@ extern "C" void app_main() {
   s.button.pending = button::Event::None;
   armWakeBudget(kWakeBudgetMs);
   const button::Event event = button::settle();
+  // Further short presses made during the previous update (several pages).
+  const uint8_t extraPresses = button::takeQueued();
   const bool pressed = event != button::Event::None;
   const bool explicitSetup = event == button::Event::Long;
   const bool wasDormant = s.offline.mode == offline::Mode::ButtonSleep;
   const bool manualRecovery = wasDormant && event == button::Event::Short && !s.setupRequired;
   const bool manualUpdate = event == button::Event::Short;
+  trace::cause(wake == power::Wake::PowerOn ? "cold" : wake == power::Wake::Abnormal ? "abnormal" :
+               wake == power::Wake::Brownout ? "brownout" : pressed ? "button" : "timer");
 
   // Every cold boot (power-on, reset, the boot after flashing) checks the
   // battery divider once, so the production flasher can reject a board whose
@@ -889,6 +1175,13 @@ extern "C" void app_main() {
     sampleSupply();
     char mv[8];
     printf("IP29_BATTERY/1 status=%s mv=%s\n", battery::verdict(supply), supplyMillivolts(mv));
+    printIdentity();
+    faultlog::print();
+  }
+  // A custom page (or footer) whose drawing did not finish last time is
+  // skipped from now on, until a different main/custom is flashed.
+  if (const char* faulted = kit::checkGuard(wake == power::Wake::PowerOn)) {
+    printf("IP29_CUSTOM_FAULT/1 page=%s\n", faulted);
     fflush(stdout);
   }
 
@@ -898,7 +1191,30 @@ extern "C" void app_main() {
     if (!previousDeadline) sleepButtonOnly();
     if (previousDeadline > power::clockUs()) power::deepSleepUntil(previousDeadline);
   }
+  // Clean up after a wake that did not end normally, before any sleep: the
+  // panel first, then a record that can be read later over USB.
+  uint8_t activeModel = 0;
+  if (health::panelLeftActive(activeModel)) recoverPanel(activeModel);
+  uint8_t brownouts = 0;
+  if (pending != health::Fault::None) {
+    recordFault(pending);
+  } else if (wake == power::Wake::Abnormal) {
+    ESP_LOGW(TAG, "abnormal reset: %s", power::resetReasonName());
+    recordFault(power::resetWasWatchdog() ? health::Fault::Watchdog : health::Fault::Panic);
+  } else if (wake == power::Wake::Brownout) {
+    brownouts = health::noteBrownout();
+    ESP_LOGW(TAG, "brownout reset (%u in a row)", unsigned(brownouts));
+    recordFault(health::Fault::Brownout);
+  }
+#if CONFIG_WEATHER_FAULT_INJECT
+  injectFault(wake == power::Wake::DeepSleep && !pressed && pending == health::Fault::None);
+#endif
+  if (pending == health::Fault::WakeTimeout && !pressed) faultSleep("wake budget exceeded");
   if (wake == power::Wake::Abnormal && !pressed) faultSleep("abnormal reset");
+  // While stopped for low battery every wake only checks the voltage. After
+  // a brownout the voltage decides too, before anything draws current again.
+  const bool resumed = supplyGate(wake != power::Wake::Brownout, brownouts);
+  if (wake == power::Wake::Brownout && !pressed) faultSleep("brownout reset");
   if ((wasDormant || s.setupRequired) && !pressed) sleepButtonOnly();
   if (manualRecovery) {
     button::setContext(button::Context::Updating);
@@ -911,13 +1227,25 @@ extern "C" void app_main() {
   if (!pressed && !offline::retryDue(s.offline, timesync::now()) &&
       retainedValid && s.settingsValid && clockTrusted()) minuteWake();
 
+  // Everything from here on uses the radio or a full refresh.
+  supplyGate(false);
+
   // Weather, recovery or portal: needs the filesystem and configuration.
   const bool fsOk = mountFilesystem();
   if (!fsOk) {
     if (wasDormant) enterDormant();  // return to the existing button sleep
     s.offline = {};  // filesystem faults do not count as an absent saved SSID
+    // Say so once on the panel (built-in glyphs need no font file) instead
+    // of retrying every hour with nothing to see.
+    if (!s.storageNoticeShown) {
+      recordFault(health::Fault::Filesystem);
+      ui::drawStorageFault(canvas);
+      showFrame(s.settingsValid ? s.model : unconfiguredModel(), false);
+      s.storageNoticeShown = true;
+    }
     faultSleep("filesystem unavailable");  // never format or discard credentials
   }
+  s.storageNoticeShown = false;
   AppConfig cfg;
   if (factory::run(kFsRoot, {factoryBegin, factoryDisplay, factoryEvent, factorySleep,
                            factory::consumeMarker, factory::armMarker}, pressed)) factorySleep();
@@ -930,10 +1258,15 @@ extern "C" void app_main() {
              cfg.showTime, cfg.sleepMinutes, cfg.startHour, cfg.endHour, cfg.city.c_str(),
              unsigned(cfg.wifiSsid.size()));
     adoptSettings(cfg);
-    // A short press shows the next page (a single page just refreshes).
-    if (manualUpdate && !manualRecovery && !wasDormant && !s.setupRequired) advancePage(cfg);
+    if (wake != power::Wake::DeepSleep) printConfigIdentity(&cfg);
+    // A short press shows the next page (a single page just refreshes). The
+    // press that ends a low-battery stop is the "press the key" of that
+    // notice: it brings back the page that was showing, without moving on.
+    if (manualUpdate && !resumed && !manualRecovery && !wasDormant && !s.setupRequired)
+      advancePage(cfg, 1u + extraPresses);
   } else {
     ESP_LOGW(TAG, "no valid /config.json");
+    if (wake != power::Wake::DeepSleep) printConfigIdentity(nullptr);
   }
   bool firstRun = !retainedValid;
 

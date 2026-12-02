@@ -45,3 +45,23 @@ TEST(button_runtime_release_rearm_has_no_business_event) {
  button::begin(true,saved);CHECK(button::settle()==button::Event::None);CHECK(now==40);
  button::prepareSleep(saved);CHECK(!saved.waitingForRelease);CHECK(saved.pending==button::Event::None);
 }
+TEST(button_runtime_counts_short_presses_during_an_update_when_pages_rotate) {
+ using namespace keyfake;init();button::begin(false,{});button::setQueueShorts(true);
+ low=true;advance(100);low=false;advance(50);  // before the update: a normal pending press
+ button::setContext(button::Context::Updating);  // ... becomes the first counted one
+ for(int i=0;i<2;++i){low=true;advance(100);low=false;advance(200);}
+ CHECK(button::peek()==button::Event::None);CHECK(!button::cancellation().requested());
+ button::Retained saved;button::prepareSleep(saved);
+ CHECK(saved.pending==button::Event::Short);CHECK(saved.queued==2);CHECK(!saved.waitingForRelease);
+ button::begin(false,saved);CHECK(button::settle()==button::Event::Short);CHECK(button::takeQueued()==2);
+ CHECK(button::takeQueued()==0);
+ // A long press during the update still wins (setup) and drops the count.
+ button::setQueueShorts(true);button::setContext(button::Context::Updating);
+ low=true;advance(100);low=false;advance(50);low=true;advance(3010);
+ CHECK(button::cancellation().requested());
+ button::prepareSleep(saved);CHECK(saved.pending==button::Event::Long);CHECK(saved.queued==0);
+ // Never more than kMaxQueued.
+ init();button::begin(false,{});button::setQueueShorts(true);button::setContext(button::Context::Updating);
+ for(int i=0;i<20;++i){low=true;advance(60);low=false;advance(60);}
+ button::prepareSleep(saved);CHECK(saved.queued==button::kMaxQueued-1);CHECK(saved.pending==button::Event::Short);
+}

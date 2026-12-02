@@ -85,7 +85,7 @@ int httpd_resp_set_status(httpd_req_t* r, const char* s) { r->status = s; return
 int httpd_resp_set_type(httpd_req_t*, const char*) { return ESP_OK; }
 int httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) { return ESP_OK; }
 int httpd_resp_sendstr(httpd_req_t* r, const char* s) { r->response = s; return ESP_OK; }
-int httpd_resp_send(httpd_req_t*, const char*, int) { return ESP_OK; }
+int httpd_resp_send(httpd_req_t* r, const char* s, int n) { if (s) r->response.assign(s, static_cast<size_t>(n)); return ESP_OK; }
 int httpd_req_recv(httpd_req_t* r, char* out, size_t n) {
   n = std::min(n, r->input.size() - r->read); memcpy(out, r->input.data() + r->read, n); r->read += n; return int(n);
 }
@@ -281,4 +281,53 @@ TEST(portal_contract_finish_after_midnight_needs_reverification) {
   });
   CHECK(audit::run(saved, true) == portal::Exit::Cancelled);
   CHECK(!std::filesystem::exists(audit::dir() + "/config.json"));
+}
+
+// Phone-set pages: content is validated, the device draws the preview, the
+// photo is uploaded as 2048 raw bytes and written next to config.json.
+TEST(portal_contract_page_content_preview_and_photo_are_saved) {
+  audit::reset();
+  AppConfig saved; saved.wifiSsid = "Home"; saved.wifiPassword = "correct-horse"; saved.locationAuto = true;
+  static std::string photo;
+  photo.assign(2048, ' '); photo[0] = static_cast<char>(0x80); photo[1] = 0; photo[2047] = 1;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] {
+    const auto tooLong = call("/api/v1/config", HTTP_POST, R"({"countdown":{"name":"一二三四五六七八九"}})");
+    CHECK(tooLong.status == "400 Bad Request" && tooLong.body.find("最多 8 个字") != std::string::npos);
+    CHECK(call("/api/v1/config", HTTP_POST, R"({"countdown":{"name":"考研","date":"2026-12-19"},"pages":"countdown,weather"})").status == "200 OK");
+    const auto pv = call("/api/v1/preview", HTTP_POST, R"({"page":"countdown","epoch":1794283200})");
+    CHECK(pv.status == "200 OK" && pv.body.find("\"ready\":true") != std::string::npos);
+    const size_t at = pv.body.find("\"frame\":\"") + 9;
+    CHECK(pv.body.find('"', at) - at == 6316);  // base64 of the 4736-byte frame
+    CHECK(call("/api/v1/preview", HTTP_POST, R"({"page":"card","epoch":1794283200})").body.find("\"ready\":false") != std::string::npos);
+    CHECK(call("/api/v1/preview", HTTP_POST, R"({"page":"weather"})").status == "400 Bad Request");
+    CHECK(call("/api/v1/photo", HTTP_GET).status == "404 Not Found");
+    CHECK(call("/api/v1/photo", HTTP_POST, std::string(100, 'x')).status == "400 Bad Request");
+    CHECK(call("/api/v1/photo", HTTP_POST, photo).status == "200 OK");
+    CHECK(call("/api/v1/photo", HTTP_GET).body == photo);
+    // The photo flag follows the upload, never the form.
+    CHECK(call("/api/v1/config", HTTP_POST, R"({"anniversary":{"title":"我们在一起","date":"2023-05-20","photo":false}})").status == "200 OK");
+    const auto cfg = call("/api/v1/config", HTTP_GET).body;
+    CHECK(cfg.find("\"photo\":true") != std::string::npos && cfg.find("\"pages\":\"countdown,weather\"") != std::string::npos);
+    CHECK(cfg.find("\"poem_count\":") != std::string::npos);
+    CHECK(call("/api/v1/finish", HTTP_POST).status == "200 OK");
+  });
+  CHECK(audit::run(saved, true) == portal::Exit::Saved);
+  const auto json = audit::read("config.json");
+  CHECK(json.find("\"pages\":\"weather\"") != std::string::npos);
+  CHECK(json.find("\"page_order\":\"countdown,weather\"") != std::string::npos);
+  CHECK(json.find("考研") != std::string::npos && json.find("我们在一起") != std::string::npos);
+  CHECK(audit::read("photo.bin") == photo);
+  // Re-entering setup shows the saved photo; removing it deletes the file.
+  AppConfig again;
+  CHECK(config::load(audit::dir().c_str(), again) && again.anniversary.photo);
+  audit::steps.clear(); audit::nextStep = 0; audit::cancelled = false;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] {
+    CHECK(call("/api/v1/photo", HTTP_GET).body == photo);
+    CHECK(call("/api/v1/photo/remove", HTTP_POST).status == "200 OK");
+    CHECK(call("/api/v1/finish", HTTP_POST).status == "200 OK");
+  });
+  CHECK(audit::run(again, true) == portal::Exit::Saved);
+  CHECK(!std::filesystem::exists(audit::dir() + "/photo.bin"));
 }

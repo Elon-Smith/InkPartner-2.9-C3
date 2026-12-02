@@ -8,6 +8,7 @@
 #include "board/button_logic.h"
 #include "weather/backoff.h"
 #include "news/news.h"
+#include "weather/snapshot.h"
 
 struct RetainedState {
   // Clock
@@ -33,6 +34,8 @@ struct RetainedState {
   news::Cache news;        // headline/validators survive deep sleep, not reset
   uint8_t batteryShown;    // battery bars last drawn + 1 (0: none yet)
   uint8_t page;            // Page shown; nextWeather is that page's next refresh
+  WeatherSnapshot shown;   // last downloaded weather, for an instant page switch
+  bool storageNoticeShown; // the "resources damaged" page is on the panel
 };
 
 namespace retained {

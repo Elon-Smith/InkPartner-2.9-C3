@@ -1,3 +1,4 @@
+#include "board/trace.h"
 #include "net/wifi.h"
 #include "net/station_attempt.h"
 
@@ -101,6 +102,7 @@ ConnectResult connect(const std::string& ssid, const std::string& password, Wifi
   if (cancel.requested()) return {ConnectStatus::Cancelled};
   const uint32_t startedMs = nowMs();
   if (!initOnce()) { failure = Failure::Internal; return {}; }
+  trace::radioOn();
   if (!hintValid(hint, ssid) && !(loadNvsHint(hint) && hintValid(hint, ssid))) hint = WifiHint{};
   const auto result = stationAttempt(ssid, password, hint, portalActive, started, startedMs + kTotalMs, cancel);
   if (result.status == ConnectStatus::Cancelled) {
@@ -108,7 +110,7 @@ ConnectResult connect(const std::string& ssid, const std::string& password, Wifi
     return result;  // cancellation neither invalidates the hint nor writes NVS
   }
   switch (result.status) {
-    case ConnectStatus::Connected: failure = Failure::None; break;
+    case ConnectStatus::Connected: failure = Failure::None; trace::connected(); break;
     case ConnectStatus::NetworkNotFound: failure = Failure::NotFound; break;
     case ConnectStatus::AuthFailed: failure = Failure::Authentication; break;
     case ConnectStatus::DriverError: failure = Failure::Internal; break;
@@ -239,6 +241,7 @@ void stop() {
     esp_wifi_stop();
     started = false;
   }
+  trace::radioOff();
 }
 
 }  // namespace wifi

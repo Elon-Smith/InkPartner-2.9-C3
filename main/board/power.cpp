@@ -2,9 +2,12 @@
 #include <initializer_list>
 #include <sys/time.h>
 
+#include "board/backstop.h"
 #include "board/board.h"
 #include "board/button.h"
+#include "board/health.h"
 #include "board/retained.h"
+#include "board/trace.h"
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -25,7 +28,8 @@ namespace {
 const char* const TAG = "power";
 constexpr gpio_num_t kHeldPins[] = {board::kEpdCs, board::kEpdRst, board::kEpdDc, board::kEpdSclk,
                                     board::kEpdMosi};
-constexpr uint32_t kFaultSleepSeconds = 3600;
+constexpr uint32_t kBackstopMarginMs = 15000;
+constexpr uint64_t kHandoffSleepUs = 1000000;
 esp_timer_handle_t watchdog = nullptr;
 void (*watchdogAction)() = nullptr;
 bool lightSleepUsable = true;
@@ -36,11 +40,25 @@ void output(gpio_num_t pin, int level) {
   gpio_set_pull_mode(pin, GPIO_FLOATING);
 }
 
+[[noreturn]] void enterDeepSleep() {
+  backstop::disarm();
+  esp_deep_sleep_start();
+}
+
+// Timer task. The main task may be in the middle of an SPI transfer or a
+// Wi-Fi call, so neither is touched here: the pins are held as they are and
+// the next boot cleans up on the main task (see armWatchdog in power.h).
 void onWatchdog(void*) {
-  ESP_LOGE(TAG, "wake budget exceeded; fault sleep");
+  ESP_LOGE(TAG, "wake budget exceeded");
+  health::setPending(health::Fault::WakeTimeout);
   if (watchdogAction) watchdogAction();
   retained::state().forceWeather = true;
-  deepSleep(kFaultSleepSeconds);
+  retained::save();
+  for (gpio_num_t pin : kHeldPins) gpio_hold_en(pin);
+  gpio_deep_sleep_hold_en();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_timer_wakeup(kHandoffSleepUs);
+  enterDeepSleep();
 }
 
 }  // namespace
@@ -89,6 +107,7 @@ Wake wakeReason() {
     case ESP_RST_TASK_WDT:
     case ESP_RST_WDT:
     case ESP_RST_SW: return Wake::Abnormal;
+    case ESP_RST_BROWNOUT: return Wake::Brownout;
     default: return Wake::PowerOn;
   }
 }
@@ -110,16 +129,30 @@ const char* resetReasonName() {
   }
 }
 
+bool resetWasWatchdog() {
+  const esp_reset_reason_t reason = esp_reset_reason();
+  return reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT;
+}
+
 void armWatchdog(uint32_t ms, void (*onTimeout)()) {
   watchdogAction = onTimeout;
   if (!watchdog) {
     const esp_timer_create_args_t args = {.callback = onWatchdog, .arg = nullptr,
                                           .dispatch_method = ESP_TIMER_TASK, .name = "wake_wdt",
                                           .skip_unhandled_events = true};
-    if (esp_timer_create(&args, &watchdog) != ESP_OK) return;
+    if (esp_timer_create(&args, &watchdog) != ESP_OK) {
+      // No software timer: the hardware watchdog alone still ends the wake.
+      ESP_LOGE(TAG, "wake watchdog timer unavailable; RTC watchdog only");
+      watchdog = nullptr;
+      backstop::arm(ms);
+      return;
+    }
   }
   esp_timer_stop(watchdog);
   esp_timer_start_once(watchdog, static_cast<uint64_t>(ms) * 1000ULL);
+  // Later than the software timer by a fixed margin plus 1/16 of the budget,
+  // so clock tolerance never lets the hardware watchdog win the race.
+  backstop::arm(ms + kBackstopMarginMs + ms / 16);
 }
 
 bool lightSleep(uint32_t ms, int wakePin, bool wakeHigh) {
@@ -162,6 +195,7 @@ static void prepareSleep(int64_t deadline) {
   input.timerDeadlineUs = deadline;
   retained::save();
   esp_wifi_stop();
+  trace::emit(deadline ? deadline - clockUs() : 0);
   uart_wait_tx_idle_polling(static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
   gpio_set_level(board::kEpdCs, 1);
   for (gpio_num_t pin : kHeldPins) {
@@ -188,12 +222,12 @@ void deepSleep(uint32_t seconds) {
 
 void deepSleepUntil(int64_t deadlineUs) {
   prepareSleep(deadlineUs);
-  esp_deep_sleep_start();
+  enterDeepSleep();
 }
 
 void deepSleepButton() {
   prepareSleep(0);
-  esp_deep_sleep_start();
+  enterDeepSleep();
 }
 
 void deepSleepShipping() {
@@ -215,7 +249,7 @@ void deepSleepShipping() {
   gpio_set_pull_mode(board::kButton, GPIO_PULLUP_ONLY);
   ESP_ERROR_CHECK(esp_deep_sleep_enable_gpio_wakeup(1ULL << board::kButton,
       input.waitingForRelease ? ESP_GPIO_WAKEUP_GPIO_HIGH : ESP_GPIO_WAKEUP_GPIO_LOW));
-  esp_deep_sleep_start();
+  enterDeepSleep();
 }
 
 }  // namespace power

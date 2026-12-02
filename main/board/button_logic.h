@@ -43,9 +43,14 @@ constexpr Event merge(Event pending, Event incoming, Context context) {
   return static_cast<unsigned>(incoming) > static_cast<unsigned>(pending) ? incoming : pending;
 }
 
+// Short presses made while a page update runs, counted when several pages
+// take turns (each one moves one more page once the refresh is done).
+constexpr uint8_t kMaxQueued = 8;
+
 struct Retained {
   bool waitingForRelease = false;
   Event pending = Event::None;
+  uint8_t queued = 0;  // short presses beyond `pending`, replayed after sleep
   int64_t timerDeadlineUs = 0;  // RTC-backed gettimeofday, survives reboot
 };
 }  // namespace button

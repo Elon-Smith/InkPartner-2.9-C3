@@ -12,11 +12,17 @@ struct Draft {
   bool wifiReady = false, weatherReady = false;
   uint32_t revision = 0;
   WeatherData weather;
+  // Anniversary photo (features::kPhotoBytes, 1 bpp) uploaded from the phone;
+  // written to <dir>/photo.bin only by commit().
+  std::string photo;
+  bool photoChanged = false;
 };
 // JSON patch; atomic validation, secret retention, verification invalidation.
 bool applyPatch(const std::string& json, Draft& draft, std::string& error);
 bool canFinish(const Draft& draft);
 bool commit(const char* dir, const Draft& draft, AppConfig& saved, std::string& error);
+// Largest JSON body accepted from the setup page (own quote lines take ~2 KB).
+constexpr size_t kMaxPatchBytes = 6144;
 using Complete = void (*)(const AppConfig&, const WeatherData&);
 using Ready = void (*)();
 enum class Exit { Saved, Cancelled, Timeout, Error };

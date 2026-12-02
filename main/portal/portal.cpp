@@ -1,5 +1,8 @@
 #include "portal/portal.h"
+#include <new>
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <memory>
 #include "cJSON.h"
@@ -11,9 +14,14 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "board/retained.h"
+#include "config/features.h"
+#include "epd/canvas.h"
+#include "kit/kit.h"
 #include "net/wifi.h"
 #include "net/time_sync.h"
 #include "portal/captive_dns.hpp"
+#include "ui/feature_pages.h"
+#include "ui/layout.h"
 #include "weather/weather.h"
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[] asm("_binary_index_html_end");
@@ -58,6 +66,7 @@ bool open(Session& s) {
 }
 esp_err_t json(httpd_req_t* req, cJSON* doc, int code = 200) {
   httpd_resp_set_status(req, code == 200 ? "200 OK" : code == 202 ? "202 Accepted" : code == 400 ? "400 Bad Request" :
+      code == 404 ? "404 Not Found" :
       code == 409 ? "409 Conflict" : code == 410 ? "410 Gone" : code == 503 ? "503 Service Unavailable" : "500 Internal Server Error");
   httpd_resp_set_type(req, "application/json; charset=utf-8");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -69,8 +78,9 @@ esp_err_t error(httpd_req_t* req, int code, const std::string& message) {
   cJSON* doc = cJSON_CreateObject(); cJSON_AddStringToObject(doc, "error", message.c_str());
   return json(req, doc, code);
 }
-bool body(httpd_req_t* req, std::string& out) {
-  if (req->content_len == 0 || req->content_len > 2048) return false;
+// Exactly `req->content_len` bytes; JSON bodies reject embedded NUL bytes.
+bool receive(httpd_req_t* req, std::string& out, size_t limit) {
+  if (req->content_len == 0 || req->content_len > limit) return false;
   out.resize(req->content_len);
   size_t read = 0;
   const int64_t deadline = esp_timer_get_time() + 5000000;
@@ -80,7 +90,10 @@ bool body(httpd_req_t* req, std::string& out) {
     if (n <= 0) return false;
     read += n;
   }
-  return read == out.size() && out.find('\0') == std::string::npos;
+  return read == out.size();
+}
+bool body(httpd_req_t* req, std::string& out) {
+  return receive(req, out, kMaxPatchBytes) && out.find('\0') == std::string::npos;
 }
 cJSON* configJson(const Draft& draft) {
   const auto& c = draft.config;
@@ -95,13 +108,18 @@ cJSON* configJson(const Draft& draft) {
   cJSON_AddNumberToObject(doc, "showtime", c.showTime);
   cJSON_AddNumberToObject(doc, "interval_minutes", c.sleepMinutes);
   cJSON_AddNumberToObject(doc, "start", c.startHour); cJSON_AddNumberToObject(doc, "end", c.endHour);
-  // Same spelling as config.json ("weather,calendar,chart,list", "sh000001,...").
-  static const char* const names[] = {"weather", "calendar", "chart", "list"};
-  std::string pages, stocks;
-  for (uint8_t p : c.pages) if (p < 4) { if (!pages.empty()) pages += ','; pages += names[p]; }
+  // Same spelling as config.json ("weather,calendar,...", "sh000001,...").
+  std::string stocks;
   for (const auto& code : c.stocks) { if (!stocks.empty()) stocks += ','; stocks += code; }
+  std::string pages;
+  for (uint8_t p : c.pages) { if (!pages.empty()) pages += ','; pages += config::pageName(p); }
   cJSON_AddStringToObject(doc, "pages", pages.c_str());
   cJSON_AddStringToObject(doc, "stocks", stocks.c_str());
+  cJSON_AddItemToObject(doc, "countdown", features::toJson(c.countdown));
+  cJSON_AddItemToObject(doc, "anniversary", features::toJson(c.anniversary));
+  cJSON_AddItemToObject(doc, "card", features::toJson(c.card));
+  cJSON_AddItemToObject(doc, "quote", features::toJson(c.quote));
+  cJSON_AddNumberToObject(doc, "poem_count", ui::kPoemCount);
   return doc;
 }
 esp_err_t root(httpd_req_t* req) {
@@ -152,6 +170,79 @@ esp_err_t setConfig(httpd_req_t* req) {
   std::string message;
   if (!applyPatch(input, s.draft, message)) return error(req, 400, message);
   return json(req, configJson(s.draft));
+}
+// ---- phone-set pages: photo and a preview drawn by the device itself
+esp_err_t getPhoto(httpd_req_t* req) {
+  auto& s = session(req);
+  std::string photo;
+  { Lock guard(s); photo = s.draft.photo; }
+  if (photo.size() != features::kPhotoBytes) return error(req, 404, "还没有照片");
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, photo.data(), static_cast<ssize_t>(photo.size()));
+}
+esp_err_t setPhoto(httpd_req_t* req) {
+  std::string input;
+  if (req->content_len != features::kPhotoBytes || !receive(req, input, features::kPhotoBytes))
+    return error(req, 400, "照片数据不完整，请重新选择");
+  auto& s = session(req); Lock guard(s);
+  if (!open(s)) return error(req, 410, "设置窗口已结束");
+  s.draft.photo = input; s.draft.photoChanged = true; s.draft.config.anniversary.photo = true; ++s.draft.revision;
+  return json(req, configJson(s.draft));
+}
+esp_err_t removePhoto(httpd_req_t* req) {
+  auto& s = session(req); Lock guard(s);
+  if (!open(s)) return error(req, 410, "设置窗口已结束");
+  s.draft.photo.clear(); s.draft.photoChanged = true; s.draft.config.anniversary.photo = false; ++s.draft.revision;
+  return json(req, configJson(s.draft));
+}
+std::string base64(const uint8_t* data, size_t size) {
+  static const char* const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((size + 2) / 3 * 4);
+  for (size_t i = 0; i < size; i += 3) {
+    const uint32_t n = (uint32_t(data[i]) << 16) | (i + 1 < size ? uint32_t(data[i + 1]) << 8 : 0) | (i + 2 < size ? data[i + 2] : 0);
+    out += table[(n >> 18) & 63]; out += table[(n >> 12) & 63];
+    out += i + 1 < size ? table[(n >> 6) & 63] : '=';
+    out += i + 2 < size ? table[n & 63] : '=';
+  }
+  return out;
+}
+// {"page":"countdown","epoch":<phone time>} -> the page exactly as the panel
+// will show it (the canvas frame, base64) plus what did not fit or is missing.
+esp_err_t preview(httpd_req_t* req) {
+  std::string input;
+  if (!body(req, input)) return error(req, 400, "预览请求不完整");
+  Json doc(cJSON_Parse(input.c_str()));
+  const cJSON* name = cJSON_GetObjectItemCaseSensitive(doc.get(), "page");
+  const cJSON* epoch = cJSON_GetObjectItemCaseSensitive(doc.get(), "epoch");
+  uint8_t page = kPageCount;
+  for (uint8_t p = static_cast<uint8_t>(Page::Countdown); p < kPageCount; ++p)
+    if (cJSON_IsString(name) && !strcmp(name->valuestring, config::pageName(p))) page = p;
+  if (page == kPageCount) return error(req, 400, "没有这个页面");
+  auto& s = session(req);
+  AppConfig cfg; std::string photo;
+  {
+    Lock guard(s);
+    if (!open(s)) return error(req, 410, "设置窗口已结束");
+    cfg = s.draft.config; photo = s.draft.photo;
+  }
+  uint32_t now = timesync::now();
+  const bool trusted = retained::state().timeValid && now >= 1609459200;
+  if (!trusted && cJSON_IsNumber(epoch) && epoch->valuedouble >= 1609459200 && epoch->valuedouble <= 4102444799.0)
+    now = static_cast<uint32_t>(epoch->valuedouble);
+  std::unique_ptr<epd::Canvas> canvas(new (std::nothrow) epd::Canvas(s.dir));
+  if (!canvas) return error(req, 503, "设备正忙，请稍后再试");
+  const uint8_t* picture = photo.size() == features::kPhotoBytes ? reinterpret_cast<const uint8_t*>(photo.data()) : nullptr;
+  ui::drawFeaturePage(*canvas, page, cfg, now, picture);
+  const kit::Diag diag = kit::diag();
+  ui::drawBatteryIcon(*canvas, 4);
+  cJSON* reply = cJSON_CreateObject();
+  cJSON_AddStringToObject(reply, "frame", base64(canvas->buffer(), epd::kFrameBytes).c_str());
+  cJSON_AddBoolToObject(reply, "ready", config::pageReady(cfg, page));
+  cJSON_AddNumberToObject(reply, "overflow", diag.overflow);
+  cJSON_AddStringToObject(reply, "missing", diag.missingText);
+  return json(req, reply);
 }
 esp_err_t enqueue(httpd_req_t* req, Work work, const char* kind, const std::string& patch = "", const std::string& query = "") {
   auto& s = session(req); Lock guard(s);
@@ -304,6 +395,15 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
   }
   s.cancel = cancel;
   if (cancel.requested()) return Exit::Cancelled;
+  // The current anniversary photo, so the page can show and keep it.
+  if (s.draft.config.anniversary.photo) {
+    const std::string file = std::string(dir) + "/" + features::kPhotoFile;
+    std::string photo(features::kPhotoBytes, ' ');
+    FILE* f = fopen(file.c_str(), "rb");
+    const bool ok = f && fread(photo.data(), 1, photo.size(), f) == photo.size();
+    if (f) fclose(f);
+    if (ok) s.draft.photo = photo; else s.draft.config.anniversary.photo = false;
+  }
   s.draft.savedConfig = s.draft.config;
   s.draft.openNetwork = haveConfig && cfg.wifiPassword.empty();
   s.target = &cfg; s.dir = dir; s.mutex = xSemaphoreCreateMutex();
@@ -317,7 +417,8 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
   // redirected by the captive DNS). The device's own HTTPS location/weather
   // request must still find a free socket, or it fails after Wi-Fi connects.
   options.max_open_sockets = kHttpSessions;
-  options.max_uri_handlers = 16; options.stack_size = 8192; options.recv_wait_timeout = 2;
+  // The preview draws a page (fonts, text layout, QR) on the HTTP task.
+  options.max_uri_handlers = 20; options.stack_size = 12288; options.recv_wait_timeout = 2;
   options.send_wait_timeout = 2; options.lru_purge_enable = true;
   httpd_handle_t server = nullptr;
   if (httpd_start(&server, &options) != ESP_OK) { dns.Stop(); wifi::stop(); vSemaphoreDelete(s.mutex); return Exit::Error; }
@@ -327,7 +428,9 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
     {"/api/v1/wifi/scan",HTTP_GET,scan},{"/api/v1/wifi/connect",HTTP_POST,connect},
     {"/api/v1/location",HTTP_GET,location},{"/api/v1/location",HTTP_POST,location},
     {"/api/v1/location/search",HTTP_GET,search},{"/api/v1/time/sync",HTTP_POST,timeSync},{"/api/v1/finish",HTTP_POST,finish},
-    {"/api/v1/finish/ack",HTTP_POST,finishAck}};
+    {"/api/v1/finish/ack",HTTP_POST,finishAck},
+    {"/api/v1/photo",HTTP_GET,getPhoto},{"/api/v1/photo",HTTP_POST,setPhoto},{"/api/v1/photo/remove",HTTP_POST,removePhoto},
+    {"/api/v1/preview",HTTP_POST,preview}};
   bool registered = true;
   for (const auto& route : routes) {
     httpd_uri_t uri{}; uri.uri = route.uri; uri.method = route.method; uri.handler = route.handler; uri.user_ctx = &s;

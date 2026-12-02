@@ -23,8 +23,20 @@ $sources = @(
   'main/weather/backoff.cpp', 'main/weather/weather_parse.cpp', 'main/weather/weather_util.cpp'
   'tests/host/test_news.cpp', 'main/news/news.cpp', 'main/news/rss.cpp', 'main/board/retained.cpp',
   'tests/host/test_factory.cpp', 'main/factory/shipping.cpp',
-  'tests/host/test_pages.cpp', 'main/ui/pages.cpp', 'main/calendar/cn_calendar.cpp', 'main/stock/stock_parse.cpp'
+  'tests/host/test_pages.cpp', 'main/ui/pages.cpp', 'main/calendar/cn_calendar.cpp', 'main/stock/stock_parse.cpp',
+  'tests/host/test_custom.cpp', 'main/kit/kit.cpp', 'main/kit/rotation.cpp', 'main/kit/registry.cpp',
+  'tests/host/test_features.cpp', 'main/config/features.cpp', 'main/ui/feature_pages.cpp', 'main/ui/poems.cpp',
+  'main/weather/snapshot.cpp', 'tests/host/test_frame_cache.cpp', 'main/ui/frame_cache.cpp',
+  'tests/host/test_health.cpp', 'main/board/health.cpp'
 ) | ForEach-Object { Join-Path $root $_ }
+# The page templates of the WorkBuddy Skill are tested when that directory is
+# present; it is not part of every checkout.
+$templates = Join-Path $root 'skill/inkpartner-29/templates'
+$templateArgs = @()
+if (Test-Path $templates) {
+  $sources += Get-ChildItem $templates -Filter *.cpp | ForEach-Object FullName
+  $templateArgs = @('-DIP29_SKILL_TEMPLATES', '-I', $templates)
+}
 
 & $cc -c -O1 "$cjson/cJSON.c" -o "$out/cJSON.o"
 if ($LASTEXITCODE) { throw 'cJSON compile failed' }
@@ -34,6 +46,7 @@ if (-not (Test-Path "$qr/qrcodegen.c")) { throw 'QR dependency missing: run ./to
 if ($LASTEXITCODE) { throw 'QR compile failed' }
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 `
   -I "$root/components/epd/include" -I "$root/main" -I "$root/tests/host" -I $cjson -I $qr `
+  @templateArgs `
   @sources "$out/cJSON.o" "$out/qrcodegen.o" -o "$out/host_tests.exe"
 if ($LASTEXITCODE) { throw 'host test compile failed' }
 & "$out/host_tests.exe" $root
@@ -50,7 +63,7 @@ if ($LASTEXITCODE) { throw 'station event tests failed' }
 
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror `
   -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
-  "$root/tests/host/main.cpp" "$root/tests/host/test_power.cpp" "$root/main/board/power.cpp" `
+  "$root/tests/host/main.cpp" "$root/tests/host/test_power.cpp" "$root/main/board/power.cpp" "$root/main/board/health.cpp" `
   -o "$out/power_tests.exe"
 if ($LASTEXITCODE) { throw 'power test compile failed' }
 & "$out/power_tests.exe" $root
@@ -62,7 +75,8 @@ if ($LASTEXITCODE) { throw 'power tests failed' }
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_app_flow.cpp" "$root/tests/host/test_app_hours.cpp" "$root/main/app_main.cpp" `
   "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
-  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" -o "$out/app_tests.exe"
+  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" `
+  "$root/main/kit/rotation.cpp" "$root/tests/host/custom_fake.cpp" "$root/main/weather/snapshot.cpp" "$root/main/board/health.cpp" -o "$out/app_tests.exe"
 if ($LASTEXITCODE) { throw 'app flow test compile failed' }
 & "$out/app_tests.exe" $root
 if ($LASTEXITCODE) { throw 'app flow tests failed' }
@@ -73,7 +87,8 @@ if ($LASTEXITCODE) { throw 'app flow tests failed' }
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_clock_timing.cpp" "$root/main/app_main.cpp" `
   "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
-  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" -o "$out/clock_tests.exe"
+  "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" `
+  "$root/main/kit/rotation.cpp" "$root/tests/host/custom_fake.cpp" "$root/main/weather/snapshot.cpp" "$root/main/board/health.cpp" -o "$out/clock_tests.exe"
 if ($LASTEXITCODE) { throw 'clock timing test compile failed' }
 & "$out/clock_tests.exe" $root
 if ($LASTEXITCODE) { throw 'clock timing tests failed' }
@@ -85,14 +100,20 @@ if ($LASTEXITCODE) { throw 'network cancellation test compile failed' }
 if ($LASTEXITCODE) { throw 'network cancellation tests failed' }
 
 # Real portal run loop and HTTP handlers: cancellation and commit precedence.
-& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_cancel.cpp" "$root/main/portal/portal.cpp" "$out/cJSON.o" -o "$out/portal_tests.exe"
+& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_cancel.cpp" "$root/main/portal/portal.cpp" `
+  "$root/main/config/features.cpp" "$root/main/weather/weather_util.cpp" `
+  "$root/main/calendar/cn_calendar.cpp" "$root/main/ui/feature_pages.cpp" "$root/main/ui/poems.cpp" "$root/main/kit/kit.cpp" `
+  "$root/components/epd/src/canvas.cpp" "$root/main/ui/layout.cpp" "$root/main/ui/bitmaps.cpp" -I "$root/components/epd/include" -I $qr "$out/qrcodegen.o" `
+  "$out/cJSON.o" -o "$out/portal_tests.exe"
 if ($LASTEXITCODE) { throw 'portal cancellation test compile failed' }
 & "$out/portal_tests.exe" $root
 if ($LASTEXITCODE) { throw 'portal cancellation tests failed' }
 
 # Real portal handlers, draft rules and config save in the order index.html
 # calls them (no secrets in responses, time sync, finish/expiry, legacy paths).
-& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$out/cJSON.o" -o "$out/contract_tests.exe"
+& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" `
+  "$root/main/config/features.cpp" "$root/main/ui/feature_pages.cpp" "$root/main/ui/poems.cpp" "$root/main/kit/kit.cpp" "$root/components/epd/src/canvas.cpp" "$root/main/ui/layout.cpp" "$root/main/ui/bitmaps.cpp" `
+  -I "$root/components/epd/include" -I $qr "$out/qrcodegen.o" "$out/cJSON.o" -o "$out/contract_tests.exe"
 if ($LASTEXITCODE) { throw 'portal contract test compile failed' }
 & "$out/contract_tests.exe" $root
 if ($LASTEXITCODE) { throw 'portal contract tests failed' }

@@ -25,6 +25,26 @@ config WEATHER_EPD_LIGHT_SLEEP
         started (never with the portal AP). Panel commands, delays, timeouts
         and waveforms are unchanged. Disable for an A/B power measurement.
 
+config WEATHER_WAKE_TRACE
+    bool "Bench: print one IP29_WAKE line per wake"
+    default n
+    help
+        One line before every deep sleep: what woke the device, which path
+        ran, how long it was awake and how long the radio was on. For serial
+        soak records (tools/serial_soak.py). Off in shipped firmware, where
+        a minute wake stays silent.
+
+config WEATHER_FAULT_INJECT
+    int "Bench only: provoke one fault after flashing (0 = off)"
+    range 0 5
+    default 0
+    help
+        Never ship a build with this set. On the first timer wake after
+        flashing: 1 = the main task never finishes (wake watchdog), 2 = the
+        timer task is stuck too (RTC watchdog), 3 = abort, 4 = abort with the
+        panel powered, 5 = show the low-battery notice. Each value fires once
+        (remembered in NVS).
+
 config WEATHER_TIMEZONE
     string "POSIX time zone"
     default "CST-8"

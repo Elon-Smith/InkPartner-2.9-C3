@@ -5,7 +5,9 @@
 
 namespace power {
 
-enum class Wake { PowerOn, DeepSleep, Abnormal };
+// Brownout: the supply sagged below the detector (weak cell under the
+// radio's load). Unlike PowerOn it must not go straight back to the radio.
+enum class Wake { PowerOn, DeepSleep, Abnormal, Brownout };
 
 void begin();  // release pin holds from the previous sleep, idle EPD lines
 Wake wakeReason();
@@ -15,9 +17,14 @@ bool buttonWake();
 bool timerWake();
 int64_t clockUs();
 const char* resetReasonName();
+bool resetWasWatchdog();  // an Abnormal reset caused by a hardware watchdog
 
-// If the wake is still running after `ms`, park the panel lines and sleep for
-// an hour (weather forced on the next wake).
+// Bounds the wake. If it is still running after `ms`, the timer task leaves
+// health::Fault::WakeTimeout for the next boot and sleeps for one second,
+// without touching SPI or Wi-Fi (the main task may be inside either). That
+// boot powers the panel off on the main task and takes the long fault sleep.
+// The chip's RTC watchdog (board/backstop.h) is armed later as well (15 s
+// plus 1/16 of `ms`), in case the timer task itself is stuck.
 void armWatchdog(uint32_t ms, void (*onTimeout)() = nullptr);
 
 // MCU light sleep for at most `ms` while the EPD refreshes (radio must be off).

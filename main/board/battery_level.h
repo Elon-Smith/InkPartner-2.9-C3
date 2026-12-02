@@ -37,4 +37,17 @@ constexpr uint8_t bars(uint16_t millivolts, uint8_t shown) {
 
 constexpr bool plausible(int millivolts) { return millivolts >= kMinValidMv && millivolts <= kMaxValidMv; }
 
+// Low-battery stop. Below kLowStopMv (read without load, before the radio)
+// the device shows a notice and stops using the radio and the panel, so a
+// weak cell is not pulled into a brownout by the Wi-Fi transmit current and
+// then drained by reset loops. It resumes once the reading is back above
+// kLowResumeMv (on USB the divider reads the charger). Design values: the
+// DC-DC's 3.00 V minimum plus margin; not yet checked on a discharged cell.
+constexpr uint16_t kLowStopMv = 3300, kLowResumeMv = 3450;
+// A reading that is not a cell voltage (clipped or failed divider) never
+// stops the device: such a board must keep working.
+constexpr bool tooLow(bool valid, int millivolts, bool wasLow) {
+  return valid && millivolts < (wasLow ? kLowResumeMv : kLowStopMv);
+}
+
 }  // namespace battery

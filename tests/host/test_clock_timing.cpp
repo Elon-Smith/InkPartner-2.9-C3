@@ -3,6 +3,8 @@
 // 09:45:51 drew "09:45"; the refresh ended after 09:46:00 and the panel kept
 // "09:45" for the whole of 09:46 because the next wake was 09:47:01.
 #include "check.h"
+#include "ui/frame_cache.h"
+#include "board/faultlog.h"
 #include "board/battery.h"
 #include "board/button.h"
 #include "board/power.h"
@@ -60,6 +62,8 @@ void setContext(Context) {}
 Event peek() { return tfake::input; }
 Event take() { auto e = tfake::input; tfake::input = Event::None; return e; }
 Event settle() { return take(); }
+void setQueueShorts(bool) {}
+uint8_t takeQueued() { return 0; }
 static bool cancelled(void*) { return false; }
 operation::Cancel cancellation() { return {cancelled, nullptr}; }
 }
@@ -72,6 +76,7 @@ bool buttonWake() { return tfake::gpio; }
 bool timerWake() { return !tfake::gpio; }
 int64_t clockUs() { return static_cast<int64_t>(tfake::now) * 1000000; }
 const char* resetReasonName() { return "fake"; }
+bool resetWasWatchdog() { return false; }
 void armWatchdog(uint32_t, void (*)()) {}
 bool lightSleep(uint32_t, int, bool) { return true; }
 [[noreturn]] void deepSleep(uint32_t seconds) { throw tfake::Sleep{seconds, false}; }
@@ -124,18 +129,30 @@ void drawWifiFailed(epd::Canvas&) {}
 bool drawPortal(epd::Canvas&, const std::string&) { return true; }
 void drawPortalEnded(epd::Canvas&) {}
 void drawSleeping(epd::Canvas&) {}
+void drawLowBattery(epd::Canvas&) {}
+void drawStorageFault(epd::Canvas&) {}
 void drawReconnecting(epd::Canvas&, bool) {}
 void drawConnectedWeatherFailed(epd::Canvas&) {}
 void drawBatteryIcon(epd::Canvas&, uint8_t) {}
 }
 namespace ui {
 void drawCalendar(epd::Canvas&, const cal::Date&) {}
+bool drawFeaturePage(epd::Canvas&, uint8_t page, const AppConfig&, uint32_t, const uint8_t*) { return page >= 4 && page <= 7; }
 void drawStockChart(epd::Canvas&, const stock::Quote&, const stock::Series&, uint32_t) {}
 void drawStockList(epd::Canvas&, const std::vector<stock::Quote>&, const std::vector<stock::Series>&, uint32_t) {}
 void drawStockFailed(epd::Canvas&) {}
 }
 namespace stock {
 Result fetch(const std::vector<std::string>&, size_t, uint32_t, operation::Cancel) { return {}; }
+}
+namespace faultlog {
+void record(health::Fault, uint32_t, uint16_t) {}
+void print() {}
+bool injectOnce(uint8_t) { return false; }
+}
+namespace frame_cache {
+bool save(const char*, uint8_t, uint32_t, uint32_t, uint32_t, const uint8_t*, size_t) { return true; }
+bool load(const char*, uint8_t, uint32_t, uint32_t, uint8_t*, size_t, uint32_t&) { return false; }
 }
 namespace battery { Reading sample() { return {true, 3900, false}; } }
 int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t*) { return 0; }
