@@ -319,8 +319,17 @@ bool factoryDisplay() {
   const bool refreshed = !panel.timedOut();
   const bool off = panel.sleep();
   bus.end();
+  health::panelIdle();  // one bounded power-off has run, as in finishPanel
   return refreshed && off && !panel.timedOut();
 }
+// Set when this wake removed the label page's marker (the first IO0 press).
+bool factoryActivated = false;
+bool consumeFactoryMarker(const char* marker) {
+  factoryActivated = factory::consumeMarker(marker);
+  return factoryActivated;
+}
+const factory::Hooks factoryHooks{factoryBegin, factoryDisplay, factoryEvent, factorySleep,
+                                  consumeFactoryMarker, factory::armMarker};
 
 [[noreturn]] void sleepButtonOnly() {
   st().clockFrameReady = false;
@@ -1138,6 +1147,7 @@ extern "C" void app_main() {
   esp_log_level_set(TAG, ESP_LOG_INFO);
 #endif
   detectedModel = -1;
+  factoryActivated = false;
   supplySampled = false;
   navigated = false;
   power::begin();
@@ -1247,8 +1257,7 @@ extern "C" void app_main() {
   }
   s.storageNoticeShown = false;
   AppConfig cfg;
-  if (factory::run(kFsRoot, {factoryBegin, factoryDisplay, factoryEvent, factorySleep,
-                           factory::consumeMarker, factory::armMarker}, pressed)) factorySleep();
+  if (factory::run(kFsRoot, factoryHooks, pressed)) factorySleep();
   // Factory resource validation uses a short watchdog; restore the normal
   // dispatcher budget after successful first-use activation.
   armWakeBudget(kWakeBudgetMs);
@@ -1291,6 +1300,14 @@ extern "C" void app_main() {
 
   if (explicitSetup || s.setupRequired || !haveConfig || !cfg.weatherReady()) {
     if (setup(cfg, haveConfig)) sleepUntilNextWake();
+    // The first press on the label page opened this setup and nothing was
+    // saved (a press in the box, no phone, or given up): back to the label
+    // page and its IO0-only sleep, exactly as shipped.
+    if (factoryActivated && !haveConfig && factory::rearm(kFsRoot)) {
+      factoryEvent("REARMED", "setup-unfinished");
+      factory::run(kFsRoot, factoryHooks);
+      factorySleep();
+    }
     if (!haveConfig || !cfg.weatherReady()) {
       s.portalAttempted = true;
       s.setupRequired = true;

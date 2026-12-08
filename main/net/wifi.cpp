@@ -28,6 +28,8 @@ constexpr uint32_t kTotalMs = 10000;
 bool initialized = false;
 bool started = false;
 bool portalActive = false;
+// Set from the event task when a phone associates with the setup AP.
+std::atomic<bool> apJoined{false};
 Failure failure = Failure::None;
 esp_netif_t* staNetif = nullptr;
 esp_netif_t* apNetif = nullptr;
@@ -147,6 +149,19 @@ bool startAccessPoint() {
   config.ap.channel = 11;
   config.ap.authmode = WIFI_AUTH_OPEN;
   config.ap.max_connection = 4;
+  // Registered once and kept. If it cannot be registered, count the AP as
+  // joined: the portal then keeps its full window instead of closing early.
+  static bool joinWatched = false;
+  apJoined = false;
+  if (!joinWatched) {
+    const auto onJoin = [](void*, esp_event_base_t, int32_t, void*) { apJoined = true; };
+    joinWatched = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, onJoin, nullptr,
+                                                      nullptr) == ESP_OK;
+    if (!joinWatched) {
+      ESP_LOGW(TAG, "AP join events unavailable; setup keeps its full window");
+      apJoined = true;
+    }
+  }
   if (started) {
     esp_wifi_stop();
     started = false;
@@ -167,6 +182,7 @@ bool startAccessPoint() {
   return true;
 }
 
+bool accessPointJoined() { return apJoined; }
 Failure lastFailure() { return failure; }
 std::string hotspotName() {
   uint8_t mac[6]{}; esp_efuse_mac_get_default(mac);

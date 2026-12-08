@@ -18,6 +18,7 @@ uint64_t now;
 bool cancelled,connected,server;
 int writes,completeCalls,phase,stops;
 uint64_t cancelledAt;
+uint64_t joinedAt;  // when a phone joins the hotspot (UINT64_MAX: never)
 std::map<std::string,httpd_uri_t> routes;
 RetainedState state;
 std::string lastStatus;
@@ -29,7 +30,7 @@ void request(const char* path,httpd_method_t method,const std::string& body="{}"
 }
 void init(Mode next) {
  mode=next;now=0;cancelled=connected=server=false;writes=completeCalls=phase=stops=0;
- cancelledAt=0;routes.clear();state={};state.timeValid=true;
+ cancelledAt=0;joinedAt=UINT64_MAX;routes.clear();state={};state.timeValid=true;
 }
 void cancel(){cancelled=true;cancelledAt=now;}
 void ready() {
@@ -38,9 +39,9 @@ void ready() {
  else if(mode!=Mode::Timeout)request("/api/v1/wifi/connect",HTTP_POST);
 }
 void complete(const AppConfig&,const WeatherData&){++completeCalls;}
-portal::Exit run() {
+portal::Exit run(uint32_t timeout=20000) {
  AppConfig cfg;cfg.wifiSsid="original";cfg.locationId="101010100";
- auto result=portal::run(cfg,true,"/unused",20000,complete,ready,{query,nullptr});
+ auto result=portal::run(cfg,true,"/unused",timeout,complete,ready,{query,nullptr});
  CHECK(!server);CHECK(stops>0);
  return result;
 }
@@ -75,6 +76,7 @@ operation::Result syncNtp(uint32_t,operation::Cancel){return operation::Result::
 }
 namespace wifi {
 bool startAccessPoint(){return true;}void stop(){++portalfake::stops;}
+bool accessPointJoined(){return portalfake::now>=portalfake::joinedAt;}
 bool stationReady(){return portalfake::connected;}
 Failure lastFailure(){return Failure::Timeout;}
 operation::Result scan(std::vector<Network>&,operation::Cancel c) {
@@ -122,4 +124,18 @@ TEST(portal_cancel_active_scan_connect_or_weather_discards_draft) {
 }
 TEST(portal_timeout_is_distinct_and_closes_services) {
  using namespace portalfake;init(Mode::Timeout);CHECK(run()==portal::Exit::Timeout);CHECK(writes==0);CHECK(now==20000);
+}
+TEST(portal_closes_early_when_no_phone_joins_the_hotspot) {
+ using namespace portalfake;init(Mode::Timeout);
+ CHECK(run(600000)==portal::Exit::Timeout);CHECK(writes==0);CHECK(now==portal::kJoinWindowMs);
+}
+TEST(portal_keeps_its_full_window_once_a_phone_has_joined) {
+ using namespace portalfake;init(Mode::Timeout);joinedAt=100000;
+ CHECK(run(600000)==portal::Exit::Timeout);CHECK(now==600000);
+ // Joined in the last moment before the join deadline still counts.
+ init(Mode::Timeout);joinedAt=portal::kJoinWindowMs-50;
+ CHECK(run(600000)==portal::Exit::Timeout);CHECK(now==600000);
+}
+TEST(portal_join_limit_never_extends_a_shorter_window) {
+ using namespace portalfake;init(Mode::Timeout);CHECK(run(120000)==portal::Exit::Timeout);CHECK(now==120000);
 }

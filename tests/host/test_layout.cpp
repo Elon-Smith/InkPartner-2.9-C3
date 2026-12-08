@@ -69,6 +69,8 @@ TEST(layout_wx29_clock_window_matches_original) {
 TEST(setup_qr_and_error_frames) {
   epd::Canvas canvas(check::path("assets/fs").c_str());
   CHECK(ui::drawPortal(canvas,"EPD29-ABCD"));
+  // The join-time line starts at column 122 and must end on the panel.
+  CHECK(canvas.measureText("5分钟内连接热点，短按退出") <= 296 - 122);
   auto write = [&](const char* name) {
     std::ofstream out(check::path(std::string("build/host-tests/")+name), std::ios::binary);
     out << "P5\n296 128\n255\n";

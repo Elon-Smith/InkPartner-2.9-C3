@@ -112,6 +112,7 @@ operation::Result syncNtp(uint32_t, operation::Cancel) { ++audit::ntpSyncs; retu
 }
 namespace wifi {
 bool startAccessPoint() { return true; }
+bool accessPointJoined() { return true; }
 void stop() {}
 bool stationReady() { return audit::stationUp; }
 Failure lastFailure() { return Failure::None; }

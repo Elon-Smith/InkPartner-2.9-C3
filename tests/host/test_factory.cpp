@@ -105,3 +105,26 @@ TEST(factory_board_shipped_by_older_release_survives_app_update) {
  CHECK(!factory::run(dir.c_str(),hooks,true));CHECK(events.back()=="ACTIVATED:io0-first-use");
  CHECK(!std::filesystem::exists(std::filesystem::path(dir)/"factory.sleeping"));
 }
+TEST(factory_unfinished_first_use_returns_to_the_label_page) {
+ namespace fs=std::filesystem;
+ auto dir=fixture();CHECK(factory::run(dir.c_str(),hooks));
+ CHECK(!factory::run(dir.c_str(),hooks,true));CHECK(events.back()=="ACTIVATED:io0-first-use");
+ // Setup saved nothing: the marker goes back and the shipping sequence repeats.
+ CHECK(factory::rearm(dir.c_str()));CHECK(!fs::exists(fs::path(dir)/"factory.tmp"));
+ CHECK(factory::run(dir.c_str(),hooks));CHECK(displays==2);CHECK(events.back()=="SLEEP_ARMED:gpio0-first-use");
+ CHECK(fs::exists(fs::path(dir)/"factory.sleeping"));
+ // Power-on and EN keep waiting; only IO0 starts setup again.
+ CHECK(factory::run(dir.c_str(),hooks));CHECK(events.back()=="WAITING:press-right-io0");CHECK(displays==2);
+ CHECK(!factory::run(dir.c_str(),hooks,true));CHECK(events.back()=="ACTIVATED:io0-first-use");
+}
+TEST(factory_rearm_refuses_saved_settings_or_an_existing_marker) {
+ namespace fs=std::filesystem;
+ for(const char* name:{"config.json","config.bak","config.tmp"}) {
+  auto dir=fixture();fs::remove(fs::path(dir)/"factory.pending");
+  {std::ofstream(fs::path(dir)/name)<<"customer";}
+  CHECK(!factory::rearm(dir.c_str()));CHECK(!fs::exists(fs::path(dir)/"factory.pending"));
+ }
+ auto dir=fixture();CHECK(!factory::rearm(dir.c_str()));  // pending marker already there
+ CHECK(factory::run(dir.c_str(),hooks));CHECK(!factory::rearm(dir.c_str()));  // armed marker
+ CHECK(!fs::exists(fs::path(dir)/"factory.tmp"));CHECK(!fs::exists(fs::path(dir)/"factory.pending"));
+}

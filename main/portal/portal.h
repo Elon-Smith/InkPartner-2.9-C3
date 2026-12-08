@@ -26,6 +26,10 @@ constexpr size_t kMaxPatchBytes = 6144;
 using Complete = void (*)(const AppConfig&, const WeatherData&);
 using Ready = void (*)();
 enum class Exit { Saved, Cancelled, Timeout, Error };
+// A setup that no phone joins within this time (from when the setup screen is
+// shown) closes like a timeout: a press in a bag or box keeps the radio on for
+// minutes, not for the whole window. ui::drawPortal tells the user this time.
+constexpr uint32_t kJoinWindowMs = 5 * 60 * 1000;
 // Complete runs on the main task after the HTTP response, before AP shutdown.
 Exit run(AppConfig& config, bool haveConfig, const char* configDir, uint32_t timeoutMs, Complete complete,
          Ready ready = nullptr, operation::Cancel cancel = {});

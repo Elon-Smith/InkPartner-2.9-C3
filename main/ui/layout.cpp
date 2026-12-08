@@ -173,7 +173,8 @@ bool drawPortal(Canvas& c, const std::string& ssid) {
   c.drawText(56, 122, "连接后打开设置页面");
   c.drawText(74, 122, "未弹出时浏览器访问");
   c.drawText(92, 122, "192.168.4.1");
-  c.drawText(112, 122, "10分钟内完成，短按退出");
+  // Five minutes: portal::kJoinWindowMs. Once a phone joins, the full window applies.
+  c.drawText(112, 122, "5分钟内连接热点，短按退出");
   uint8_t scratch[qrcodegen_BUFFER_LEN_FOR_VERSION(3)]{}, qr[qrcodegen_BUFFER_LEN_FOR_VERSION(3)]{};
   const std::string payload = "WIFI:T:nopass;S:" + ssid + ";;";
   if (!qrcodegen_encodeText(payload.c_str(), scratch, qr, qrcodegen_Ecc_MEDIUM, 1, 3, qrcodegen_Mask_AUTO, true)) return false;

@@ -439,7 +439,11 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
   httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, redirect);
   httpd_register_err_handler(server, HTTPD_405_METHOD_NOT_ALLOWED, redirect);
   if (registered && ready) ready();  // only advertise a usable AP and HTTP server
-  ESP_LOGI(TAG, "setup ready; window %lu seconds", static_cast<unsigned long>(timeoutMs / 1000));
+  // Counted from the screen showing the QR code, so the user gets all of it.
+  const int64_t joinBy = esp_timer_get_time() + static_cast<int64_t>(std::min(timeoutMs, kJoinWindowMs)) * 1000;
+  bool joined = false;
+  ESP_LOGI(TAG, "setup ready; window %lu seconds, %lu to join", static_cast<unsigned long>(timeoutMs / 1000),
+           static_cast<unsigned long>(std::min(timeoutMs, kJoinWindowMs) / 1000));
   while (registered) {
     {
       Lock guard(s);
@@ -448,6 +452,12 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
       if (s.saved) {
         if (s.cancel.requested() || s.completionSeen || esp_timer_get_time() - s.committedAt >= 15000000) break;
       } else if (!open(s)) break;
+      joined = joined || wifi::accessPointJoined();
+      if (!s.saved && !joined && esp_timer_get_time() >= joinBy) {
+        ESP_LOGI(TAG, "no phone joined the setup hotspot; closing");
+        s.deadline = esp_timer_get_time();  // ends like the window running out
+        break;
+      }
     }
     execute(s);
     vTaskDelay(pdMS_TO_TICKS(50));

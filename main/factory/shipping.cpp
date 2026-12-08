@@ -56,6 +56,23 @@ bool armMarker(const char* pending, const char* armed) {
   return rename(pending, armed) == 0 && absent(pending) && stat(armed, &s) == 0;
 }
 
+bool rearm(const char* root) {
+  const std::string base = std::string(root) + "/";
+  const std::string pending = base + "factory.pending", temp = base + "factory.tmp";
+  for (const char* name : {"config.json", "config.bak", "config.tmp", "factory.pending", "factory.sleeping"})
+    if (!absent(base + name)) return false;
+  FILE* f = fopen(temp.c_str(), "wb");
+  if (!f) return false;
+  const size_t n = sizeof(kMarker) - 1;
+  bool ok = fwrite(kMarker, 1, n, f) == n;
+  ok = fclose(f) == 0 && ok;
+  if (!ok || rename(temp.c_str(), pending.c_str()) != 0) {
+    remove(temp.c_str());
+    return false;
+  }
+  return !absent(pending);
+}
+
 bool run(const char* root, const Hooks& h, bool activate) {
   const std::string base = std::string(root) + "/";
   const std::string pending = base + "factory.pending";
