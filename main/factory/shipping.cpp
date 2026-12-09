@@ -8,6 +8,10 @@
 
 namespace factory {
 namespace {
+constexpr char kPendingFile[] = "factory.pending";
+constexpr char kArmedFile[] = "factory.sleeping";
+// The customer's settings (config::load/save): never shipped over or waited on.
+constexpr const char* kConfigFiles[] = {"config.json", "config.bak", "config.tmp"};
 bool resourceValid(const std::string& path, const Resource& expected) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
@@ -28,6 +32,11 @@ bool resourceValid(const std::string& path, const Resource& expected) {
 bool absent(const std::string& path) {
   struct stat s{};
   return stat(path.c_str(), &s) != 0 && errno == ENOENT;
+}
+bool configPresent(const std::string& base) {
+  for (const char* name : kConfigFiles)
+    if (!absent(base + name)) return true;
+  return false;
 }
 // The second line names the package that wrote the marker. A shipped board
 // must keep waiting for (and accept) IO0 after a normal app-only update to a
@@ -58,9 +67,8 @@ bool armMarker(const char* pending, const char* armed) {
 
 bool rearm(const char* root) {
   const std::string base = std::string(root) + "/";
-  const std::string pending = base + "factory.pending", temp = base + "factory.tmp";
-  for (const char* name : {"config.json", "config.bak", "config.tmp", "factory.pending", "factory.sleeping"})
-    if (!absent(base + name)) return false;
+  const std::string pending = base + kPendingFile, temp = base + "factory.tmp";
+  if (configPresent(base) || !absent(pending) || !absent(base + kArmedFile)) return false;
   FILE* f = fopen(temp.c_str(), "wb");
   if (!f) return false;
   const size_t n = sizeof(kMarker) - 1;
@@ -75,8 +83,8 @@ bool rearm(const char* root) {
 
 bool run(const char* root, const Hooks& h, bool activate) {
   const std::string base = std::string(root) + "/";
-  const std::string pending = base + "factory.pending";
-  const std::string armed = base + "factory.sleeping";
+  const std::string pending = base + kPendingFile;
+  const std::string armed = base + kArmedFile;
   const bool isPending = !absent(pending), isArmed = !absent(armed);
   if (!isPending && !isArmed) return false;
   const std::string& marker = isPending ? pending : armed;
@@ -91,8 +99,7 @@ bool run(const char* root, const Hooks& h, bool activate) {
   const bool markerOk = !ferror(f) && n < sizeof(data) && markerValid(data, n);
   const bool closed = fclose(f) == 0;
   if (!markerOk || !closed) return fail("marker-invalid");
-  for (const char* config : {"config.json", "config.bak", "config.tmp"})
-    if (!absent(base + config)) return fail("user-config-present");
+  if (configPresent(base)) return fail("user-config-present");
   for (const auto& resource : kResources)
     if (!resourceValid(base + resource.name, resource)) return fail(resource.name);
   if (isArmed) {

@@ -440,10 +440,11 @@ Exit run(AppConfig& cfg, bool haveConfig, const char* dir, uint32_t timeoutMs, C
   httpd_register_err_handler(server, HTTPD_405_METHOD_NOT_ALLOWED, redirect);
   if (registered && ready) ready();  // only advertise a usable AP and HTTP server
   // Counted from the screen showing the QR code, so the user gets all of it.
-  const int64_t joinBy = esp_timer_get_time() + static_cast<int64_t>(std::min(timeoutMs, kJoinWindowMs)) * 1000;
+  const uint32_t joinMs = std::min(timeoutMs, kJoinWindowMs);
+  const int64_t joinBy = esp_timer_get_time() + static_cast<int64_t>(joinMs) * 1000;
   bool joined = false;
   ESP_LOGI(TAG, "setup ready; window %lu seconds, %lu to join", static_cast<unsigned long>(timeoutMs / 1000),
-           static_cast<unsigned long>(std::min(timeoutMs, kJoinWindowMs) / 1000));
+           static_cast<unsigned long>(joinMs / 1000));
   while (registered) {
     {
       Lock guard(s);

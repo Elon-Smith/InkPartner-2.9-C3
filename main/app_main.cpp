@@ -570,6 +570,7 @@ void minuteWake() {
 
 uint8_t setupModel = kModel2in9d;
 bool recoverySetup = false;
+static_assert(portal::kJoinWindowMs == 5 * 60 * 1000, "ui::drawPortal says 5 minutes to join");
 void showPortalScreen() {
   ui::drawPortal(canvas, wifi::hotspotName());
   if (recoverySetup) {
@@ -1303,7 +1304,7 @@ extern "C" void app_main() {
     // The first press on the label page opened this setup and nothing was
     // saved (a press in the box, no phone, or given up): back to the label
     // page and its IO0-only sleep, exactly as shipped.
-    if (factoryActivated && !haveConfig && factory::rearm(kFsRoot)) {
+    if (factoryActivated && factory::rearm(kFsRoot)) {
       factoryEvent("REARMED", "setup-unfinished");
       factory::run(kFsRoot, factoryHooks);
       factorySleep();

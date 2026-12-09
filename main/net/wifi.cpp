@@ -28,8 +28,11 @@ constexpr uint32_t kTotalMs = 10000;
 bool initialized = false;
 bool started = false;
 bool portalActive = false;
-// Set from the event task when a phone associates with the setup AP.
+// Set from the event task when a phone associates with the setup AP. Without
+// the event (registration failed) every AP counts as joined, so setup keeps
+// its full window instead of closing early.
 std::atomic<bool> apJoined{false};
+bool joinWatched = false;
 Failure failure = Failure::None;
 esp_netif_t* staNetif = nullptr;
 esp_netif_t* apNetif = nullptr;
@@ -59,6 +62,9 @@ bool initOnce() {
   // setup scan and to the missing-SSID scan (falsely leading to dormant sleep).
   // CN allows 1-13; 802.11d still follows the connected AP's country IE.
   if (esp_wifi_set_country_code("CN", true) != ESP_OK) ESP_LOGW(TAG, "country code CN not applied");
+  joinWatched = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED,
+      [](void*, esp_event_base_t, int32_t, void*) { apJoined = true; }, nullptr, nullptr) == ESP_OK;
+  if (!joinWatched) ESP_LOGW(TAG, "AP join events unavailable; setup keeps its full window");
   initialized = true;
   return true;
 }
@@ -149,19 +155,7 @@ bool startAccessPoint() {
   config.ap.channel = 11;
   config.ap.authmode = WIFI_AUTH_OPEN;
   config.ap.max_connection = 4;
-  // Registered once and kept. If it cannot be registered, count the AP as
-  // joined: the portal then keeps its full window instead of closing early.
-  static bool joinWatched = false;
   apJoined = false;
-  if (!joinWatched) {
-    const auto onJoin = [](void*, esp_event_base_t, int32_t, void*) { apJoined = true; };
-    joinWatched = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, onJoin, nullptr,
-                                                      nullptr) == ESP_OK;
-    if (!joinWatched) {
-      ESP_LOGW(TAG, "AP join events unavailable; setup keeps its full window");
-      apJoined = true;
-    }
-  }
   if (started) {
     esp_wifi_stop();
     started = false;
@@ -182,7 +176,7 @@ bool startAccessPoint() {
   return true;
 }
 
-bool accessPointJoined() { return apJoined; }
+bool accessPointJoined() { return !joinWatched || apJoined; }
 Failure lastFailure() { return failure; }
 std::string hotspotName() {
   uint8_t mac[6]{}; esp_efuse_mac_get_default(mac);
