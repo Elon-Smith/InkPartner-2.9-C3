@@ -1,6 +1,11 @@
 #include "weather/snapshot.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
+
+#include "calendar/cn_calendar.h"
+#include "weather/weather_parse.h"
 
 namespace snapshot {
 namespace {
@@ -30,6 +35,24 @@ DayForecast getDay(const WeatherSnapshot::Day& in) {
   d.textDay = get(in.textDay); d.textNight = get(in.textNight);
   d.iconDay = in.iconDay; d.iconNight = in.iconNight;
   return d;
+}
+
+constexpr const char* kUnknown = "--";
+
+DayForecast unknownDay() {
+  DayForecast d;
+  d.tempMin = d.tempMax = d.textDay = d.textNight = kUnknown;
+  d.iconDay = d.iconNight = kNoWeatherIcon;
+  return d;
+}
+
+// Days since 1970-01-01 of "YYYY-MM-DD"; false when it is not one.
+bool dayNumber(const std::string& iso, int32_t& days) {
+  int y = 0, m = 0, d = 0;
+  if (iso.size() != 10 || sscanf(iso.c_str(), "%4d-%2d-%2d", &y, &m, &d) != 3) return false;
+  if (m < 1 || m > 12 || d < 1 || d > cal::daysInMonth(y, m)) return false;
+  days = cal::daysFromCivil(y, m, d);
+  return true;
 }
 
 }  // namespace
@@ -66,6 +89,36 @@ bool fresh(const WeatherSnapshot& s, uint32_t now, uint32_t hash, uint16_t maxAg
   if (s.valid != 1 || s.hash != hash || now < s.fetchedAt) return false;
   if (now - s.fetchedAt >= static_cast<uint32_t>(maxAgeMinutes) * 60U) return false;
   return isoToday == std::string(s.date, strnlen(s.date, sizeof(s.date)));
+}
+
+WeatherData offline(const WeatherSnapshot& s, uint32_t hash, const std::string& city, const std::string& isoToday,
+                    bool recent) {
+  WeatherData kept;
+  int32_t today = 0, fetched = 0;
+  const bool ours = s.hash == hash && load(s, kept) && dayNumber(isoToday, today) && dayNumber(kept.date, fetched);
+  // A clock set back across midnight makes the download "tomorrow": it is
+  // still the newest weather there is.
+  const int32_t age = ours ? std::max<int32_t>(today - fetched, 0) : -1;
+  WeatherData w;
+  if (age == 0) {
+    w = kept;
+  } else {
+    w.city = ours ? kept.city : city;
+    if (age == 1 && recent) {
+      w.nowTemp = kept.nowTemp; w.nowHumidity = kept.nowHumidity; w.nowText = kept.nowText;
+      w.airQuality = kept.airQuality; w.aqi = kept.aqi; w.nowIcon = kept.nowIcon;
+    } else {
+      w.nowTemp = w.nowHumidity = w.nowText = w.airQuality = kUnknown;
+      w.nowIcon = kNoWeatherIcon;
+    }
+    w.today = age == 1 ? kept.tomorrow : unknownDay();
+    w.tomorrow = unknownDay();
+  }
+  w.date = isoToday;
+  w.dateLine = isoToday + " " + weather::weekday(isoToday);
+  if (!weather::lunarDate(isoToday, w.lunar)) w.lunar.clear();
+  w.message.clear();
+  return w;
 }
 
 }  // namespace snapshot

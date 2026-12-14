@@ -38,10 +38,13 @@
 ```powershell
 ./tools/build.ps1 -Bench trace              # 每次入睡前多输出一行 IP29_WAKE，产物在 build-bench/trace/
 ./tools/build.ps1 -Bench inject -Inject 1   # 烧录后的第一次定时唤醒时制造一次故障，产物在 build-bench/inject1/
+./tools/build.ps1 -Bench diag               # IP29_WAKE 加 INFO 日志（含每次 NTP 的拨动量和学到的走时速率），产物在 build-bench/diag/
+./tools/build.ps1 -Bench offline            # 同 diag，时间可信且学到第一个走时速率后改为扫描一个不存在的热点名（真实射频，等同路由器断电）（手机设时则立即），验收离线运行与走时补偿，产物在 build-bench/offline/
+./tools/build.ps1 -Bench offline-now        # 同 offline，但第一次天气下载完成后立即“断网”，几小时内看完 5 分钟复查和每小时重试，产物在 build-bench/offline-now/
 ./tools/flash_app.ps1 -Port COM23 -BuildDir build-bench/trace   # 只写 0x10000
 ```
 
-台架构建有自己的目录和 `sdkconfig`，不会影响 `build/` 里的发布配置；`build.ps1` 在发布构建结束时会检查没有带上这两个选项。`-Inject` 的取值：1 主任务不结束（验证唤醒看门狗），2 定时器任务也卡住（验证 RTC 看门狗），3 直接崩溃，4 屏幕通电时崩溃，5 显示低电量提示页。每个取值只触发一次（记在 NVS 里）。`IP29_WAKE/1` 的字段：`cause`（cold/timer/button/abnormal/brownout）、`path`（clock/weather/local/stock/portal/fault/lowbat）、`awake_ms`、`radio_ms`、`conn_ms`、`result`、`mv`、`heap_min`、`stack_min`、`sleep_s`。
+台架构建有自己的目录和 `sdkconfig`，不会影响 `build/` 里的发布配置；`build.ps1` 在发布构建结束时会检查没有带上这些台架选项（`WEATHER_WAKE_TRACE`、`WEATHER_FAULT_INJECT`、`WEATHER_BENCH_OFFLINE`）。`-Inject` 的取值：1 主任务不结束（验证唤醒看门狗），2 定时器任务也卡住（验证 RTC 看门狗），3 直接崩溃，4 屏幕通电时崩溃，5 显示低电量提示页。每个取值只触发一次（记在 NVS 里）。`IP29_WAKE/1` 的字段：`cause`（cold/timer/button/abnormal/brownout）、`path`（clock/weather/local/stock/portal/fault/lowbat）、`awake_ms`、`radio_ms`、`conn_ms`、`result`、`mv`、`heap_min`、`stack_min`、`sleep_s`。
 
 ## 烧录
 
@@ -69,17 +72,32 @@
 激活后行为与日常使用完全一致。出货模式收到 `IP29_READY/1 display`（说明没有进入休眠）、
 `WAITING`（刚清空的芯片不应已武装）或任何 `"event":"FAIL"` 都判定失败。
 
-流程：包哈希/源码指纹校验 → 检查 ESP32-C3 与 4 MB 容量 → 整片擦除并校验 →
-写入 bootloader、分区表、应用和所选模式的资源镜像 → 四段 MD5 校验 → 复位与启动回执。
+流程：包哈希/源码指纹校验 → 检查 ESP32-C3 与 4 MB 容量 → 整片擦除 →
+写入 bootloader、分区表、应用和所选模式的资源镜像（esptool 逐段 MD5 校验）→ 未写入区域空白校验 → 复位与启动回执。
 
 - 擦除前打开全部镜像，包缺失/损坏、芯片不符、Flash 容量不符、加密或安全启动设备会停止。
-- 整片擦除后验证全部 4 MB 为 0xFF；擦除失败不继续写入。
-- 每次始终写齐四段，NVS/PHY 在启动前验证为空，固件随后可重新生成校准信息。
+- 擦除失败不继续写入。写入后每段由 esptool 在设备端比对 MD5，其余未写入区域（含 NVS/PHY）逐段验证为 0xFF，
+  因此 4 MB 中每个字节要么是已校验的镜像，要么是已校验的空白；固件随后可重新生成校准信息。
+- 每次始终写齐四段。
 - 旧资源损坏、不同分区布局和首装中断均无需另行修复，重试再次清空并完整写入。
-- 仍使用同一个串口句柄，写入断线不会自动重连到可能被更换的设备。
+- 窗口空闲时会先占住选中的串口（每 150 ms 刷新一次列表，设备插上约 0.2 秒内打开，提示行显示“已为烧录占住 COMx”），
+  点击时再交给烧录进程。原因：有的软件会探测每个新出现的串口并长时间占用——本机的 Hachimodock 每 3 秒扫描一次，
+  以 4000000 波特率探测，新板约 8 秒放弃，已烧好处于休眠、没有输出的板子要占满 40 秒超时
+  （它的记录在 `%LOCALAPPDATA%\com.petmanager.desktop\logs\usb-transfer.jsonl`）。
+  窗口开着期间其他工具打不开这个串口；刚烧录成功的那块板不再占用。
+- 没抢到时，连接阶段（擦除之前）自动等待：串口被占用最多等 45 秒，不存在或连接中断最多等 10 秒，
+  窗口显示“正在等待”并在日志里记下原始错误；超时才报失败，并说明是占用还是掉线。不必重新插拔。
+  首次插入的新序列号在 Windows 装好驱动前也会短暂掉线。芯片无响应、型号或容量不符不重试。
+- 擦除开始后仍使用同一个串口句柄，写入断线不会自动重连到可能被更换的设备。
 - 必须收到所选模式的成功回执（见上表，含电池 ADC 检测）并继续观察至少三秒无启动故障；90 秒无回执报失败。
-- 失败显示原因及日志，支持一键重试；日志位于 `build/quick-flash-logs/`。
-- 默认 460800 波特率；数据线不稳定可改为 115200。全过程不要拔线。
+- 失败显示原因及日志，支持一键重试；换板后（原串口消失）窗口恢复“准备就绪”，上一块板的结果只留一行备注。
+  日志位于 `build/quick-flash-logs/`，开头记录目标串口、波特率和模式，每行带相对时间，
+  结尾汇总各阶段用时，只保留最近 30 份。
+- 默认 921600 波特率（另有 2000000、1500000、460800、115200）。单板约 54 秒，其中串口传输约 15 秒，
+  提高波特率只缩短这一段（2000000 预计省约 8 秒，尚待实板验证后再定是否改默认）；
+  Flash 写入约 20 秒和设备端校验约 13 秒与波特率无关。数据线不稳定时改为 460800 或 115200。全过程不要拔线。
+- 工具直接调用 ESP-IDF 5.5 的 venv Python（`C:\Espressif\tools\python\v5.5*\venv`，可用 `WEATHER_IDF_PYTHON` 指定），
+  不再激活整套 IDF 环境。
 
 首次准备以及**固件源码改变后**，开发者只需执行一次：
 
@@ -92,11 +110,12 @@
 `main/factory/generated.h` 的 `kMarker`（固件主机测试使用的同一字符串）。两份都确认不含
 `factory.sleeping` 和任何 `config.*`；还会按固件资源校验表核对九项资源的大小与 CRC32，
 不一致时拒绝打包，避免出货启动报 `FAIL`。不打包设备配置。固定包放在忽略的
-`build/quick-flash-packages/`，全部成功后原子更新 `build/quick-flash-current.json`。
+`build/quick-flash-packages/`，全部成功后原子更新 `build/quick-flash-current.json`，再删除其余旧包。
 源代码变化后旧包会被拦截；不会在烧录时偷偷重新编译。
+烧录包在 `build/` 里：整个删除或 `fullclean` 重建 `build/` 后，一键烧录会在“校验”一步报“尚未准备烧录包”，重新运行上面的命令即可（2026-12-08 实际遇到过）。
 
-本机运行环境：Windows、Python 3 + Tkinter/pyserial、PowerShell 7、ESP-IDF 5.5 环境中的
-esptool 4.12.0。准备包还需要主机 gcc（可用 WEATHER_HOST_CC 指定）。
+本机运行环境：Windows、Python 3 + Tkinter/pyserial、ESP-IDF 5.5 venv 中的 esptool 4.12.0
+（命令行入口 `quick_flash_run.ps1` 需要 PowerShell 7）。准备包还需要主机 gcc：`-Cc path	o\gcc.exe`，或环境变量 `WEATHER_HOST_CC`，或 `WEATHER_HOST_CXX` 所在目录的 gcc，或 PATH 中的 gcc；在构建前就检查，找不到时立即退出、旧包不变。
 2026-11-21 前准备的旧包（manifest schema 1，没有出货镜像）会被拦截，需重新运行一次上面的命令。
 
 命令行也可直接运行：`./tools/quick_flash_run.ps1 -Port COM7 -Mode ship`（`-Mode test` 为测试模式；省略时为出货）。
@@ -215,7 +234,7 @@ $py = 'C:\Users\<你>\AppData\Local\Programs\Python\Python311\python.exe'   # 64
 
 预览中的天气字段是排版测试样本，新闻标题来自输入 RSS；该工具不访问网络或设备。
 
-另有独立主机可执行文件：`station_tests.exe` 编译真实 `station_attempt.cpp`，模拟 IDF 扫描、认证与 DHCP 事件；`power_tests.exe` 编译真实 `power.cpp`，验证定时器加 GPIO 双唤醒、仅 GPIO 睡眠、长按松手和上下拉；`app_tests.exe` 直接运行真实 `app_main.cpp`，注入网络/屏幕/睡眠边界，检查连续唤醒、配网超时、互联网/FS/BUSY 故障和按键恢复，以及即时切页（短按回到天气页重画快照、本地页先画后校时、切到股票页直接显示保存的画面且过了刷新点重新下载）。`clock_tests.exe` 同样运行真实 `app_main.cpp`，让取天气和全刷消耗时间，检查全刷跨过分钟边界后 1 秒内更正时钟，而不是保留上一分钟。`contract_tests.exe` 按页面调用顺序运行真实配网处理器、草稿规则与配置保存（不回传密码、手机校时规则、完成前天气过期、旧接口，以及页面内容、设备端预览和照片的保存与删除）；`weather_tests.exe` 运行真实 `weather.cpp`，检查 404/302 地区失效、限流与临时故障的分类。断网截止时间、跨日重试、失时时钟页与内嵌休眠字形也在主机测试内。
+另有独立主机可执行文件：`station_tests.exe` 编译真实 `station_attempt.cpp`，模拟 IDF 扫描、认证与 DHCP 事件；`power_tests.exe` 编译真实 `power.cpp`，验证定时器加 GPIO 双唤醒、仅 GPIO 睡眠、长按松手和上下拉；`app_tests.exe` 直接运行真实 `app_main.cpp`，注入网络/屏幕/睡眠边界，检查连续唤醒、配网超时、互联网/FS/BUSY 故障和按键恢复，以及即时切页（短按回到天气页重画快照、本地页先画后校时、切到股票页直接显示保存的画面且过了刷新点重新下载）。`clock_tests.exe` 同样运行真实 `app_main.cpp`，让取天气和全刷消耗时间，检查全刷跨过分钟边界后 1 秒内更正时钟，而不是保留上一分钟。`contract_tests.exe` 按页面调用顺序运行真实配网处理器、草稿规则与配置保存（不回传密码、手机校时规则、完成前天气过期、旧接口，以及页面内容、设备端预览和照片的保存与删除）；`weather_tests.exe` 运行真实 `weather.cpp`，检查 404/302 地区失效、限流与临时故障的分类。断网重试（5 分钟复查、之后在天气时段内每小时）、跨零点本地重画、离线天气画面按天顺延、走时速率的学习与补偿、失时时钟页与内嵌提示字形也在主机测试内。
 
 ### 日用省电选项
 

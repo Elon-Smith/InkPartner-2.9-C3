@@ -45,6 +45,28 @@ config WEATHER_FAULT_INJECT
         panel powered, 5 = show the low-battery notice. Each value fires once
         (remembered in NVS).
 
+config WEATHER_BENCH_OFFLINE
+    bool "Bench only: the saved network goes missing once the clock is set"
+    default n
+    help
+        Never ship a build with this set. Once the clock is trusted, station
+        connections outside the setup page look for a network name that
+        does not exist (the real scan, as with the router switched off) -
+        except while the first clock rate is being measured (after a
+        cold-boot NTP sync, until the next sync some 6 hours later has
+        learned it). A clock set from the phone goes offline at once. For
+        an unattended check of offline running (minute clock, midnight
+        redraw, hourly retries) with the drift compensation.
+
+config WEATHER_BENCH_OFFLINE_NOW
+    bool "Bench only: missing right after the first weather download"
+    depends on WEATHER_BENCH_OFFLINE
+    default n
+    help
+        The saved network goes missing as soon as one weather download is
+        on the panel, without waiting for a clock rate: the retries after
+        5 minutes and then hourly can be watched within a few hours.
+
 config WEATHER_TIMEZONE
     string "POSIX time zone"
     default "CST-8"

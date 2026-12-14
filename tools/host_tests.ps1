@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 $sources = @(
   'tests/host/main.cpp', 'tests/host/test_epd.cpp', 'tests/host/test_layout.cpp', 'tests/host/test_logic.cpp',
-  'tests/host/test_offline.cpp', 'tests/host/test_button.cpp', 'main/net/offline_policy.cpp', 'main/ui/power_screens.cpp',
+  'tests/host/test_offline.cpp', 'tests/host/test_button.cpp', 'main/net/offline_policy.cpp', 'main/net/clock_drift.cpp', 'main/ui/power_screens.cpp',
   'components/epd/src/canvas.cpp', 'components/epd/src/detect.cpp', 'components/epd/src/panel_2in9d.cpp', 'components/epd/src/panel_wx29.cpp',
   'main/config/app_config.cpp', 'main/config/validate.cpp', 'main/net/http_date.cpp',
   'main/portal/portal_state.cpp', 'main/portal/dns_packet.cpp', 'main/ui/bitmaps.cpp', 'main/ui/layout.cpp',
@@ -74,7 +74,7 @@ if ($LASTEXITCODE) { throw 'power tests failed' }
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror `
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_app_flow.cpp" "$root/tests/host/test_app_hours.cpp" "$root/main/app_main.cpp" `
-  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
+  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/net/clock_drift.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
   "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" `
   "$root/main/kit/rotation.cpp" "$root/tests/host/custom_fake.cpp" "$root/main/weather/snapshot.cpp" "$root/main/board/health.cpp" -o "$out/app_tests.exe"
 if ($LASTEXITCODE) { throw 'app flow test compile failed' }
@@ -86,7 +86,7 @@ if ($LASTEXITCODE) { throw 'app flow tests failed' }
 & $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror `
   -I "$root/tests/host/app_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" `
   "$root/tests/host/main.cpp" "$root/tests/host/test_clock_timing.cpp" "$root/main/app_main.cpp" `
-  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
+  "$root/main/factory/shipping.cpp" "$root/main/net/offline_policy.cpp" "$root/main/net/clock_drift.cpp" "$root/main/weather/backoff.cpp" "$root/main/news/news.cpp" "$root/main/news/rss.cpp" `
   "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" "$root/main/weather/weather_util.cpp" `
   "$root/main/kit/rotation.cpp" "$root/tests/host/custom_fake.cpp" "$root/main/weather/snapshot.cpp" "$root/main/board/health.cpp" -o "$out/clock_tests.exe"
 if ($LASTEXITCODE) { throw 'clock timing test compile failed' }
@@ -100,7 +100,7 @@ if ($LASTEXITCODE) { throw 'network cancellation test compile failed' }
 if ($LASTEXITCODE) { throw 'network cancellation tests failed' }
 
 # Real portal run loop and HTTP handlers: cancellation and commit precedence.
-& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_cancel.cpp" "$root/main/portal/portal.cpp" `
+& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_cancel.cpp" "$root/main/portal/portal.cpp" "$root/main/net/clock_drift.cpp" `
   "$root/main/config/features.cpp" "$root/main/weather/weather_util.cpp" `
   "$root/main/calendar/cn_calendar.cpp" "$root/main/ui/feature_pages.cpp" "$root/main/ui/poems.cpp" "$root/main/kit/kit.cpp" `
   "$root/components/epd/src/canvas.cpp" "$root/main/ui/layout.cpp" "$root/main/ui/bitmaps.cpp" -I "$root/components/epd/include" -I $qr "$out/qrcodegen.o" `
@@ -111,7 +111,7 @@ if ($LASTEXITCODE) { throw 'portal cancellation tests failed' }
 
 # Real portal handlers, draft rules and config save in the order index.html
 # calls them (no secrets in responses, time sync, finish/expiry, legacy paths).
-& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" `
+& $Cxx -std=gnu++20 -O1 -Wall -Wextra -Werror -Wno-missing-field-initializers -finput-charset=UTF-8 -I "$root/tests/host/network_fake" -I "$root/tests/host/power_fake" -I "$root/main" -I "$root/tests/host" -I $cjson "$root/tests/host/main.cpp" "$root/tests/host/test_portal_contract.cpp" "$root/main/portal/portal.cpp" "$root/main/net/clock_drift.cpp" "$root/main/portal/portal_state.cpp" "$root/main/config/app_config.cpp" "$root/main/config/validate.cpp" "$root/main/weather/weather_parse.cpp" "$root/main/weather/weather_util.cpp" "$root/main/stock/stock_parse.cpp" "$root/main/calendar/cn_calendar.cpp" `
   "$root/main/config/features.cpp" "$root/main/ui/feature_pages.cpp" "$root/main/ui/poems.cpp" "$root/main/kit/kit.cpp" "$root/components/epd/src/canvas.cpp" "$root/main/ui/layout.cpp" "$root/main/ui/bitmaps.cpp" `
   -I "$root/components/epd/include" -I $qr "$out/qrcodegen.o" "$out/cJSON.o" -o "$out/contract_tests.exe"
 if ($LASTEXITCODE) { throw 'portal contract test compile failed' }

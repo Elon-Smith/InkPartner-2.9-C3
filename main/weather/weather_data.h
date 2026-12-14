@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <string>
 
+// Icon index for weather that is not known (drawn as nothing).
+constexpr int kNoWeatherIcon = -1;
+
 struct DayForecast {
   std::string tempMin, tempMax;   // "16"
   std::string textDay, textNight; // "晴"

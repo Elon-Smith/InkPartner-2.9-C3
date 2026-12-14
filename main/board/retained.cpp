@@ -6,7 +6,7 @@
 namespace retained {
 namespace {
 
-constexpr uint32_t kVersion = 0x52455441;  // "RETA" (10); adds storageNoticeShown
+constexpr uint32_t kVersion = 0x52455442;  // "RETB" (11); adds drift, weatherDay, offline Away
 
 struct Slot {
   uint32_t version;
@@ -17,7 +17,7 @@ struct Slot {
 // The layout is the format. A different size under the same kVersion would
 // let one build read another build's state after a deep-sleep wake: when
 // this fails, give kVersion a new value and update the size with it.
-static_assert(sizeof(Slot) == 904, "RetainedState changed: bump kVersion and this size together");
+static_assert(sizeof(Slot) == 928, "RetainedState changed: bump kVersion and this size together");
 #endif
 // constinit: must never be re-initialised by a constructor on deep-sleep wakes.
 constinit RTC_DATA_ATTR Slot slot{};

@@ -37,8 +37,6 @@ bool stationReady();
 bool startAccessPoint();
 // True once a phone has associated with the AP since startAccessPoint().
 bool accessPointJoined();
-// Name of the connected station network, or "" when not connected.
-std::string connectedSsid();
 // True between a successful start (station or portal AP) and stop().
 bool running();
 void stop();

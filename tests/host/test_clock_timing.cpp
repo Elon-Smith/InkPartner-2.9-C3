@@ -99,6 +99,9 @@ namespace timesync {
 void applyTimezone() {}
 uint32_t now() { return tfake::now; }
 void set(uint32_t t) { tfake::now = t; }
+int64_t nowUs() { return static_cast<int64_t>(tfake::now) * 1000000; }
+void shiftUs(int64_t) {}
+int64_t lastStepUs() { return 0; }
 operation::Result syncNtp(uint32_t, operation::Cancel) { return tfake::ntpSuccess ? operation::Result::Ok : operation::Result::Failed; }
 LocalTime local(uint32_t t) { uint32_t d = (t - tfake::epoch) % 86400; return {int(d / 3600), int(d % 3600 / 60), int(d % 60)}; }
 }
@@ -128,11 +131,8 @@ void drawWeatherFailed(epd::Canvas&) {}
 void drawWifiFailed(epd::Canvas&) {}
 bool drawPortal(epd::Canvas&, const std::string&) { return true; }
 void drawPortalEnded(epd::Canvas&) {}
-void drawSleeping(epd::Canvas&) {}
 void drawLowBattery(epd::Canvas&) {}
 void drawStorageFault(epd::Canvas&) {}
-void drawReconnecting(epd::Canvas&, bool) {}
-void drawConnectedWeatherFailed(epd::Canvas&) {}
 void drawBatteryIcon(epd::Canvas&, uint8_t) {}
 }
 namespace ui {

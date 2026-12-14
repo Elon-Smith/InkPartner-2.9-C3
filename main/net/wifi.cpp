@@ -18,6 +18,10 @@
 #include "esp_wifi.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
+#if CONFIG_WEATHER_BENCH_OFFLINE
+#include "board/retained.h"
+#endif
 
 namespace wifi {
 namespace {
@@ -59,7 +63,7 @@ bool initOnce() {
   if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK) { esp_wifi_deinit(); return false; }
   // IDF defaults to world-safe "01" (channels 1-11 only). Chinese routers
   // often auto-select channel 12/13: such networks were invisible to the
-  // setup scan and to the missing-SSID scan (falsely leading to dormant sleep).
+  // setup scan and to the missing-SSID scan (falsely counted as missing).
   // CN allows 1-13; 802.11d still follows the connected AP's country IE.
   if (esp_wifi_set_country_code("CN", true) != ESP_OK) ESP_LOGW(TAG, "country code CN not applied");
   joinWatched = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED,
@@ -94,6 +98,27 @@ uint32_t nowMs() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
 }  // namespace
 
+#if CONFIG_WEATHER_BENCH_OFFLINE
+// Bench builds only (tools/build.ps1 -Bench offline / offline-now, see
+// Kconfig): the saved network goes "missing". The station then looks for a
+// name that is not on the air, through the same radio and scan path as a
+// router that is switched off.
+const char* const kBenchAbsentSsid = "IP29-BENCH-ABSENT";
+static bool benchNetworkMissing() {
+  const RetainedState& s = retained::state();
+#if CONFIG_WEATHER_BENCH_OFFLINE_NOW
+  // As soon as one weather download is on the panel.
+  return s.timeValid && s.shown.fetchedAt != 0;
+#else
+  // Once the clock is set, except while the first clock rate is measured
+  // (an NTP anchor, nothing learned yet): one overnight run then shows
+  // offline running and the drift compensation together.
+  const bool measuring = s.drift.anchorUnix != 0 && s.drift.samples == 0;
+  return s.timeValid && !measuring;
+#endif
+}
+#endif
+
 bool hintValid(const WifiHint& hint, const std::string& ssid) {
   if (hint.magic != kHintMagic || hint.ssidHash != validate::fnv1a(ssid.data(), ssid.size()) ||
       hint.channel < 1 || hint.channel > 14 || hint.checksum != hintChecksum(hint))
@@ -106,8 +131,13 @@ bool hintValid(const WifiHint& hint, const std::string& ssid) {
   return !zero && !ones;
 }
 
-ConnectResult connect(const std::string& ssid, const std::string& password, WifiHint& hint, operation::Cancel cancel) {
+ConnectResult connect(const std::string& saved, const std::string& password, WifiHint& hint, operation::Cancel cancel) {
   if (cancel.requested()) return {ConnectStatus::Cancelled};
+#if CONFIG_WEATHER_BENCH_OFFLINE
+  const std::string ssid = !portalActive && benchNetworkMissing() ? kBenchAbsentSsid : saved;
+#else
+  const std::string& ssid = saved;
+#endif
   const uint32_t startedMs = nowMs();
   if (!initOnce()) { failure = Failure::Internal; return {}; }
   trace::radioOn();
@@ -235,12 +265,6 @@ operation::Result scan(std::vector<Network>& out, operation::Cancel cancel) {
   }
   std::sort(out.begin(), out.end(), [](const Network& a, const Network& b) { return a.rssi > b.rssi; });
   return Result::Ok;
-}
-
-std::string connectedSsid() {
-  wifi_ap_record_t ap;
-  if (!initialized || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return "";
-  return reinterpret_cast<const char*>(ap.ssid);
 }
 
 bool running() { return started; }

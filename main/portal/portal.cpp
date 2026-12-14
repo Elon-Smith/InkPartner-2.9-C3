@@ -17,6 +17,7 @@
 #include "config/features.h"
 #include "epd/canvas.h"
 #include "kit/kit.h"
+#include "net/clock_drift.h"
 #include "net/wifi.h"
 #include "net/time_sync.h"
 #include "portal/captive_dns.hpp"
@@ -305,6 +306,7 @@ esp_err_t timeSync(httpd_req_t* req) {
     const uint32_t t = static_cast<uint32_t>(epoch->valuedouble);
     if (s.draft.weatherReady && weather::localDate(t) != s.draft.weather.date) s.draft.weatherReady = false;
     timesync::set(t); retained::state().timeValid = true; s.phoneClock = true;
+    drift::forget(retained::state().drift, timesync::nowUs());
   }
   cJSON* reply = cJSON_CreateObject();
   cJSON_AddBoolToObject(reply, "applied", !trusted);
@@ -337,6 +339,15 @@ esp_err_t redirect(httpd_req_t* req, httpd_err_code_t) {
   httpd_resp_set_status(req, "302 Found"); httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store"); return httpd_resp_sendstr(req, "");
 }
+// A trusted clock this long after its last NTP sync is synced again on the
+// setup page's connect (app_main.cpp: kNtpIntervalSeconds). After a long
+// offline stretch it may be minutes off.
+constexpr uint32_t kStaleClockSeconds = 6 * 3600;
+bool clockStale() {
+  const RetainedState& r = retained::state();
+  return !r.timeValid || timesync::now() - r.lastNtpSync >= kStaleClockSeconds;
+}
+
 void execute(Session& s) {
   Work work; AppConfig cfg; std::string query; uint32_t budget; bool phoneClock;
   {
@@ -360,9 +371,9 @@ void execute(Session& s) {
         case wifi::Failure::NotFound: message = "未找到这个 Wi-Fi，请确认名称和 2.4 GHz 网络"; break;
         default: message = "连接超时，请靠近路由器后重试";
       }
-    } else if ((phoneClock || !retained::state().timeValid) &&
-               timesync::syncNtp(3000, s.cancel) == operation::Result::Ok) {
+    } else if ((phoneClock || clockStale()) && timesync::syncNtp(3000, s.cancel) == operation::Result::Ok) {
       retained::state().timeValid = true; retained::state().lastNtpSync = timesync::now(); ntpSynced = true;
+      drift::anchor(retained::state().drift, timesync::now(), timesync::nowUs());
     }
   } else if (!retained::state().timeValid || timesync::now() < 1609459200) message = "请同步手机时间后重试";
   else if (work == Work::Search) ok = weather::search(query, results, message, std::min<uint32_t>(12000, budget), s.cancel) == operation::Result::Ok;
@@ -380,7 +391,10 @@ void execute(Session& s) {
     s.draft.weather = fetched.data; s.draft.weatherReady = true;
     s.draft.config.locationId = fetched.location.id; s.draft.config.locationName = fetched.location.name;
     s.draft.config.city = fetched.data.city; s.draft.config.legacyLocation = false;
-    if (fetched.serverTime) { timesync::set(fetched.serverTime); retained::state().timeValid = true; s.phoneClock = false; }
+    if (fetched.serverTime && (s.phoneClock || clockStale())) {
+      timesync::set(fetched.serverTime); retained::state().timeValid = true; s.phoneClock = false;
+      drift::forget(retained::state().drift, timesync::nowUs());
+    }
   }
   if (ntpSynced) s.phoneClock = false;
   s.busy = false; s.jobState = ok ? "done" : "failed"; s.error = message;

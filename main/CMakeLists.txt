@@ -27,6 +27,7 @@ idf_component_register(
     "net/time_sync.cpp"
     "net/wifi.cpp"
     "net/station_attempt.cpp"
+    "net/clock_drift.cpp"
     "net/offline_policy.cpp"
     "news/news.cpp"
     "news/rss.cpp"

@@ -43,6 +43,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "net/clock_drift.h"
 #include "net/http_date.h"
 #include "net/https.h"
 #include "net/time_sync.h"
@@ -69,7 +70,6 @@ const char* const TAG = "app";
 constexpr const char* kFsRoot = "/fs";
 constexpr uint32_t kWakeBudgetMs = 75000;
 constexpr uint32_t kPortalTimeoutMs = 10 * 60 * 1000;
-constexpr uint32_t kRecoveryPortalTimeoutMs = 5 * 60 * 1000;
 constexpr uint32_t kFaultSleepSeconds = 3600;
 constexpr uint32_t kLowBatteryCheckSeconds = 6 * 3600;  // voltage only, no radio or panel
 constexpr uint8_t kBrownoutsBeforeStop = 2;
@@ -147,6 +147,9 @@ uint32_t drawnClock = 0;
 
 uint32_t minuteStart(uint32_t t) { return t - static_cast<uint32_t>(timesync::local(t).second); }
 
+// The minute to show at `now` is already on the panel from this wake.
+bool clockShown(uint32_t now) { return drawnClock && minuteStart(drawnClock) == minuteStart(displayTime(now)); }
+
 uint32_t secondsToNextMinute(uint32_t now) {
   const uint32_t shown = displayTime(now);
   // A full refresh (about 3.6 s) that ended after a minute boundary, or a
@@ -170,6 +173,39 @@ uint32_t networkWaitSeconds(uint32_t now) {
   if (!clockTrusted()) return backoff::networkRetrySeconds(r.failures);
   const int32_t left = static_cast<int32_t>(r.dueUnix - now);
   return left > 0 ? static_cast<uint32_t>(left) : 0;
+}
+
+// Local day (days since 1970-01-01, UTC+8) of a Unix time.
+int32_t localDay(uint32_t t) {
+  const cal::Date d = cal::localDate(t);
+  return cal::daysFromCivil(d.year, d.month, d.day);
+}
+
+// Seconds to just after the next local midnight.
+uint32_t secondsToNextDay(uint32_t now) { return cal::nextLocalMidnight(now) + 5 - now; }
+
+// The weather picture on the panel shows an earlier day: midnight passed
+// without a download. It is redrawn from what the device has.
+bool weatherDayStale(uint32_t now) { return weatherPage() && st().weatherDay && localDay(now) > st().weatherDay; }
+
+// The saved network was not found (offline::Mode) and its next try is not
+// due yet. Only the weather page waits on it; the other pages keep their own
+// schedule meanwhile.
+bool offlineWaiting(uint32_t now) {
+  return weatherPage() && st().offline.mode != offline::Mode::Normal && !offline::retryDue(st().offline, now);
+}
+bool offlineRetryDue(uint32_t now) { return weatherPage() && offline::retryDue(st().offline, now); }
+
+// The current page's refresh is due on this wake: forced, its next refresh
+// time, or the network retry, inside the weather hours (which only bind the
+// weather page); for the weather page with the saved network missing, its
+// hourly retry.
+bool refreshDue(uint32_t now) {
+  const RetainedState& s = st();
+  if (weatherPage() && s.offline.mode != offline::Mode::Normal) return offline::retryDue(s.offline, now);
+  const bool due = s.forceWeather || (s.network.failures ? static_cast<int32_t>(now - s.network.dueUnix) >= 0
+                                                         : static_cast<int32_t>(now - s.nextWeather) >= 0);
+  return due && windowOpen(now);
 }
 
 // Pages chosen in the setup page that can be shown (the phone-set pages need
@@ -339,11 +375,15 @@ const factory::Hooks factoryHooks{factoryBegin, factoryDisplay, factoryEvent, fa
 }
 
 [[noreturn]] void sleepFor(uint32_t seconds) {
-  if (st().setupRequired || st().offline.mode == offline::Mode::ButtonSleep) sleepButtonOnly();
-  if (st().offline.mode == offline::Mode::RetryPending) {
-    const auto left = offline::remaining(st().offline, timesync::now());
+  if (st().setupRequired) sleepButtonOnly();
+  const uint32_t now = timesync::now();
+  if (weatherPage() && st().offline.mode != offline::Mode::Normal) {
+    const auto left = offline::remaining(st().offline, now);
     if (seconds > left) seconds = left;
   }
+  // A weather picture on the panel is redrawn for the new day at midnight.
+  if (weatherPage() && st().weatherDay && clockTrusted() && seconds > secondsToNextDay(now))
+    seconds = secondsToNextDay(now);
   bus.end();
   power::deepSleep(seconds);
 }
@@ -411,6 +451,7 @@ void recoverPanel(uint8_t model) {
 // Full refresh of the canvas on the configured panel.
 void showFrame(uint8_t model, bool confirmClock) {
   st().clockFrameReady = false;
+  st().weatherDay = 0;  // showWeather sets it after its refresh
   epd::Panel& panel = panelFor(model);
   beginPanel(model);
   const int64_t started = esp_timer_get_time();
@@ -428,14 +469,6 @@ void showFrame(uint8_t model, bool confirmClock) {
   }
   st().clockFrameReady = confirmClock && clockTrusted() && !panel.timedOut() &&
       (model != kModel2in9d || panel2in9d.hasClockFrame());
-}
-
-[[noreturn]] void enterDormant() {
-  st().offline.mode = offline::Mode::ButtonSleep;
-  wifi::stop();
-  ui::drawSleeping(canvas);
-  showFrame(st().settingsValid ? st().model : unconfiguredModel(), false);
-  sleepButtonOnly();
 }
 
 // Minute update. False when the 2.9D retained frame is missing and a full
@@ -497,11 +530,22 @@ bool refreshClock(uint32_t now) {
 
 // ---------------------------------------------------------------- sleeping
 
-// This deadline uses RTC-backed uptime/wall time without requiring NTP. It is
-// checked before weather-hour/backoff gating. No radio work before it expires.
+// While the saved network is missing, the weather page tries it again at
+// offline::State::retryAt (RTC-backed wall time, no NTP needed) and keeps its
+// minute clock meanwhile, without the radio. Returns when the retry is due,
+// or (`updateClock`) when the page must first be redrawn in full from what
+// the device has: a new day, or a lost clock frame. `updateClock` also puts
+// the current minute on the panel unless this wake already drew it.
 void waitOfflineRetry(bool updateClock) {
-  if (st().offline.mode != offline::Mode::RetryPending || offline::retryDue(st().offline, timesync::now())) return;
-  if (updateClock && canUpdateClock() && !refreshClock(timesync::now())) st().clockFrameReady = false;
+  const uint32_t start = timesync::now();
+  if (!offlineWaiting(start)) return;
+  if (updateClock && (weatherDayStale(start) ||
+                      (st().showTime == 1 && clockTrusted() && (!st().clockFrameReady || dRecoveryNeeded()))))
+    return;
+  if (updateClock && canUpdateClock() && !clockShown(start) && !refreshClock(start)) {
+    st().clockFrameReady = false;
+    return;
+  }
   const auto now = timesync::now();
   if (offline::retryDue(st().offline, now)) return;
   sleepFor(offline::nextSleep(st().offline, now, canUpdateClock(), secondsToNextMinute(now)));
@@ -521,8 +565,8 @@ void waitOfflineRetry(bool updateClock) {
 }
 
 [[noreturn]] void sleepUntilNextWake() {
-  if (st().setupRequired || st().offline.mode == offline::Mode::ButtonSleep) sleepButtonOnly();
-  if (st().offline.mode == offline::Mode::RetryPending) {
+  if (st().setupRequired) sleepButtonOnly();
+  if (weatherPage() && st().offline.mode != offline::Mode::Normal) {
     waitOfflineRetry(false);
     sleepFor(1);
   }
@@ -532,7 +576,10 @@ void waitOfflineRetry(bool updateClock) {
   uint32_t seconds = kWeatherOnlyWakeSeconds;
   if (clockTrusted()) {
     const int32_t untilDue = static_cast<int32_t>(st().nextWeather - now);
-    if (untilDue < static_cast<int32_t>(seconds)) seconds = untilDue < 60 ? 60 : static_cast<uint32_t>(untilDue);
+    // Sleep to the refresh itself, even when it is seconds away (the drift
+    // correction ends a long sleep a little early); an overdue one that
+    // could not run on this wake waits a minute.
+    if (untilDue < static_cast<int32_t>(seconds)) seconds = untilDue <= 0 ? 60 : static_cast<uint32_t>(untilDue);
     // Outside the update hours nothing can run before the window opens: do
     // not wake every minute for an overdue interval (weather-only layout).
     const uint32_t opens = secondsUntilWindow(now);
@@ -550,11 +597,14 @@ void minuteWake() {
   RetainedState& s = st();
   const uint32_t now = timesync::now();
   const bool radio = !backoff::weatherBlocked(s.weather, s.weatherHash, true, now);
-  const bool due = s.forceWeather || (s.network.failures ? static_cast<int32_t>(now - s.network.dueUnix) >= 0
-                                                         : static_cast<int32_t>(now - s.nextWeather) >= 0);
+  const bool due = refreshDue(now);
   ESP_LOGI(TAG, "minute wake: due=%d window=%d radio=%d", due, windowOpen(now), radio);
-  if (due && windowOpen(now) && (!usesDClock() || radio)) return;
-  if (dRecoveryNeeded() || (s.showTime == 1 && !s.clockFrameReady)) {
+  if (due && (!usesDClock() || radio)) return;
+  // A new day, or a lost clock frame while the network is missing: the page
+  // is redrawn in full from what the device has.
+  const bool frameLost = dRecoveryNeeded() || (s.showTime == 1 && !s.clockFrameReady);
+  if (weatherDayStale(now) || (frameLost && offlineWaiting(now))) return;
+  if (frameLost) {
     const uint32_t wait = networkWaitSeconds(now) > weatherWaitSeconds(now) ? networkWaitSeconds(now)
                                                                              : weatherWaitSeconds(now);
     if (wait == 0) return;  // rebuild now, even outside the weather hours
@@ -569,19 +619,9 @@ void minuteWake() {
 }
 
 uint8_t setupModel = kModel2in9d;
-bool recoverySetup = false;
 static_assert(portal::kJoinWindowMs == 5 * 60 * 1000, "ui::drawPortal says 5 minutes to join");
 void showPortalScreen() {
   ui::drawPortal(canvas, wifi::hotspotName());
-  if (recoverySetup) {
-    // Keep the QR and URL from the new portal, changing only its phase/title.
-    for (int x = 8; x < 20; ++x) for (int y = 122; y < epd::kHeight; ++y)
-      canvas.buffer()[y * 16 + x / 8] |= 0x80 >> (x % 8);
-    for (int x = 112; x < 124; ++x) for (int y = 122; y < epd::kHeight; ++y)
-      canvas.buffer()[y * 16 + x / 8] |= 0x80 >> (x % 8);
-    canvas.drawText(8, 122, "连接失败，请重新配网");
-    canvas.drawText(112, 122, "5分钟内完成，短按退出");
-  }
   showFrame(setupModel, false);
 }
 
@@ -665,6 +705,15 @@ void rememberWeather(const AppConfig& cfg, const WeatherData& weather) {
   snapshot::store(st().shown, weather, timesync::now(), cfg.weatherHash());
 }
 
+// Local day of a weather picture: its date, else the day it is drawn.
+int32_t pictureDay(const WeatherData& weather) {
+  int y = 0, m = 0, d = 0;
+  if (weather.date.size() == 10 && sscanf(weather.date.c_str(), "%4d-%2d-%2d", &y, &m, &d) == 3 &&
+      m >= 1 && m <= 12 && d >= 1 && d <= cal::daysInMonth(y, m))
+    return cal::daysFromCivil(y, m, d);
+  return localDay(timesync::now());
+}
+
 void showWeather(const AppConfig& cfg, const WeatherData& weather) {
   const bool withClock = cfg.showTime == 1 && clockTrusted();
   if (withClock) {
@@ -674,6 +723,7 @@ void showWeather(const AppConfig& cfg, const WeatherData& weather) {
   } else ui::drawWeatherOnly(canvas, weather);
   drawSupplyIcon();
   showFrame(cfg.epdModel, withClock);
+  st().weatherDay = pictureDay(weather);
 }
 
 // Anniversary photo set on the phone (/fs/photo.bin), or nullptr.
@@ -764,6 +814,79 @@ void updateNews(const AppConfig& cfg, WeatherData& weather) {
   if (!message.empty()) weather.message = message;
   ESP_LOGI(TAG, "news: result=%u cached=%u", static_cast<unsigned>(result), !message.empty());
 }
+// The last attempt to reach the network or this page's source failed (the
+// backoff record is shared with the stock pages, keyed by the page hash).
+bool unreachable() {
+  const RetainedState& s = st();
+  return s.offline.mode != offline::Mode::Normal || s.network.failures ||
+         (s.weather.failureCount && s.weather.configHash == s.weatherHash);
+}
+
+// The weather page from what the device has, without a download: the last
+// download as it was while it is current (same day, within the update
+// interval), else its offline form (snapshot::offline). Its message line is
+// the custom footer when there is one (local content); otherwise the
+// headline: as downloaded or cached while current, empty when offline.
+WeatherData localWeather(const AppConfig& cfg) {
+  RetainedState& s = st();
+  const uint32_t now = timesync::now();
+  const std::string today = cal::isoDate(cal::localDate(now));
+  WeatherData w;
+  const bool current = snapshot::fresh(s.shown, now, cfg.weatherHash(), s.sleepMinutes, today) && snapshot::load(s.shown, w);
+  if (!current) {
+    const bool recent = now >= s.shown.fetchedAt && now - s.shown.fetchedAt < static_cast<uint32_t>(s.sleepMinutes) * 60U;
+    w = snapshot::offline(s.shown, cfg.weatherHash(), cfg.city, today, recent);
+  }
+  const std::string footer = kit::weatherFooter(now);
+  news::Fits fits{fitsNews, const_cast<AppConfig*>(&cfg)};
+  if (!footer.empty() && fits(footer)) w.message = footer;
+  else if (unreachable()) w.message.clear();
+  else if (!current) w.message = news::message(s.news, now, fits);
+  return w;
+}
+
+// No weather could be downloaded on this wake. The page is redrawn from what
+// the device has only where the panel does not show it as it should: after a
+// press onto it, with another picture on the panel, on a new day, or with
+// the clock frame lost. True when it was redrawn.
+bool showOfflineIfNeeded(const AppConfig& cfg) {
+  if (!clockTrusted()) return false;
+  const uint32_t now = timesync::now();
+  const bool needed = navigated || !st().weatherDay || weatherDayStale(now) ||
+                      (cfg.showTime == 1 && !st().clockFrameReady) || dRecoveryNeeded();
+  if (!needed) return false;
+  ESP_LOGI(TAG, "weather page drawn without a download");
+  showWeather(cfg, localWeather(cfg));
+  return true;
+}
+
+// NTP has just set the clock. One that was trusted before shows the rate it
+// ran at since the previous sync, which is then taken off on every wake
+// (clock_drift.h); an untrusted one only starts the measurement.
+void ntpSynced(bool hadTime) {
+  RetainedState& s = st();
+  const uint32_t since = s.drift.anchorUnix ? timesync::now() - s.drift.anchorUnix : 0;
+  const bool learned = hadTime && drift::learn(s.drift, timesync::lastStepUs(), timesync::now(), timesync::nowUs());
+  if (!hadTime) drift::anchor(s.drift, timesync::now(), timesync::nowUs());
+  if (hadTime)
+    ESP_LOGI(TAG, "NTP: step %lld ms after %lu s, rate %ld ppm%s",
+             static_cast<long long>(timesync::lastStepUs() / 1000), static_cast<unsigned long>(since),
+             static_cast<long>(s.drift.ppm), learned ? " (learned)" : "");
+  else
+    ESP_LOGI(TAG, "NTP: clock set, rate measurement starts");
+  s.timeValid = true;
+  s.lastNtpSync = timesync::now();
+}
+
+// The clock was set from a response's HTTP Date (NTP failed).
+void httpDateAdopted(uint32_t serverTime) {
+  RetainedState& s = st();
+  timesync::set(serverTime);
+  drift::forget(s.drift, timesync::nowUs());
+  s.timeValid = true;
+  s.lastNtpSync = serverTime;
+}
+
 void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
   adoptSettings(cfg);
   st().weather = WeatherBackoff{}; st().network = NetworkRetry{};
@@ -793,9 +916,8 @@ void completeSetup(const AppConfig& cfg, const WeatherData& weather) {
   wifi::stop();
   showWeather(cfg, display);
 }
-bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
-  const auto timeout = recovery ? kRecoveryPortalTimeoutMs : kPortalTimeoutMs;
-  recoverySetup = recovery;
+bool setup(AppConfig& cfg, bool haveConfig) {
+  const auto timeout = kPortalTimeoutMs;
   trace::path("portal");
   setupModel = haveConfig ? cfg.epdModel : unconfiguredModel();
   if (!haveConfig) {
@@ -815,66 +937,63 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
 }
 
 // Calendar and custom pages: no network unless the clock needs NTP (cold
-// boot, or a day since the last sync). A failed sync with a trusted clock
-// still redraws.
-[[noreturn]] void calendarCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected) {
+// boot, or a day since the last sync). They work offline for as long as the
+// clock runs; a failed sync with a trusted clock still redraws.
+[[noreturn]] void calendarCycle(AppConfig& cfg, bool firstRun) {
   trace::path("local");
   RetainedState& s = st();
   const uint32_t now = timesync::now();
   // A trusted clock draws the page first, so a press shows it at once; the
   // daily time sync follows the refresh and redraws only if the day changed.
-  if (clockTrusted() && !alreadyConnected) {
+  if (clockTrusted()) {
     s.network = NetworkRetry{};
-    s.offline = {};
     const uint32_t drawnDay = cal::nextLocalMidnight(timesync::now());
     showLocal(cfg);
-    if (now - s.lastNtpSync >= kCalendarNtpSeconds) {
+    // While the weather page knows the saved network is missing, the sync
+    // waits for its next hourly try instead of scanning on every wake.
+    const bool missing = s.offline.mode != offline::Mode::Normal && !offline::retryDue(s.offline, now);
+    if (now - s.lastNtpSync >= kCalendarNtpSeconds && !missing) {
       const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
       yieldToSetup();
       if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
+      if (connection.connected()) s.offline = {};
       if (connection.connected() &&
-          timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok) {
-        s.timeValid = true;
-        s.lastNtpSync = timesync::now();
-      }
+          timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok)
+        ntpSynced(true);
       yieldToSetup();
       wifi::stop();
       if (cal::nextLocalMidnight(timesync::now()) != drawnDay) showLocal(cfg);
     }
     sleepUntilNextWake();
   }
-  if (alreadyConnected || !clockTrusted() || now - s.lastNtpSync >= kCalendarNtpSeconds) {
-    if (!alreadyConnected) sampleSupply();
-    const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
-        wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
-    yieldToSetup();
-    if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
-    if (connection.connected() &&
-        timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok) {
-      s.timeValid = true;
-      s.lastNtpSync = timesync::now();
+  // No trusted clock (a cold boot): nothing can be drawn before a sync.
+  sampleSupply();
+  const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+  yieldToSetup();
+  if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
+  if (connection.connected()) s.offline = {};
+  if (connection.connected() &&
+      timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok)
+    ntpSynced(false);
+  yieldToSetup();
+  wifi::stop();
+  if (!clockTrusted()) {
+    s.forceWeather = true;
+    backoff::recordNetworkFailure(s.network, false, now);
+    if (firstRun) {
+      ui::drawWifiFailed(canvas);
+      showFrame(cfg.epdModel, false);
     }
-    yieldToSetup();
-    wifi::stop();
-    if (!clockTrusted()) {
-      s.forceWeather = true;
-      backoff::recordNetworkFailure(s.network, false, now);
-      if (firstRun) {
-        ui::drawWifiFailed(canvas);
-        showFrame(cfg.epdModel, false);
-      }
-      sleepUntilNetworkRetry();
-    }
+    sleepUntilNetworkRetry();
   }
   s.network = NetworkRetry{};
-  s.offline = {};
   showLocal(cfg);
   sleepUntilNextWake();
 }
 
 // Stock pages: quotes on the trading-session schedule with the weather path's
 // connection and NTP / HTTP Date handling; backoff keyed by pageHash.
-[[noreturn]] void stockCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected, bool manualUpdate) {
+[[noreturn]] void stockCycle(AppConfig& cfg, bool firstRun, bool manualUpdate) {
   trace::path("stock");
   RetainedState& s = st();
   uint32_t now = timesync::now();
@@ -882,7 +1001,7 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   // its last refresh is what a download would show now, so it is drawn at
   // once without the radio.
   uint32_t until = 0;
-  if (navigated && !alreadyConnected && clockTrusted() &&
+  if (navigated && clockTrusted() &&
       frame_cache::load(kFsRoot, s.page, pictureHash(cfg, s.page), now, canvas.buffer(), epd::kFrameBytes, until)) {
     ESP_LOGI(TAG, "stocks: kept picture until %u", static_cast<unsigned>(until));
     drawSupplyIcon();
@@ -892,40 +1011,33 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     sleepUntilNextWake();
   }
   if (backoff::weatherBlocked(s.weather, s.weatherHash, clockTrusted(), now) && !manualUpdate) {
-    if (alreadyConnected) wifi::stop();
     ESP_LOGW(TAG, "Stock request deferred by backoff (class %u)", s.weather.failureClass);
     const uint32_t wait = weatherWaitSeconds(now);
     sleepFor(wait ? (wait > 3600 ? 3600 : wait) : 60);
   }
-  if (!alreadyConnected) sampleSupply();
-  const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
-      wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+  sampleSupply();
+  const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
   yieldToSetup();
   if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
   if (!connection.connected()) {
     wifi::stop();
     s.forceWeather = true;
     backoff::recordNetworkFailure(s.network, clockTrusted(), timesync::now());
-    if (firstRun) {
-      ui::drawWifiFailed(canvas);
-      showFrame(cfg.epdModel, false);
-    }
+    // A press onto this page must not leave the previous page on the panel.
+    if (firstRun && !clockTrusted()) ui::drawWifiFailed(canvas);
+    else if (firstRun || navigated) ui::drawStockFailed(canvas);
+    if (firstRun || navigated) showFrame(cfg.epdModel, false);
     sleepUntilNetworkRetry();
   }
   const bool hadTime = clockTrusted();
   const bool ntpWanted = !hadTime || now - s.lastNtpSync >= kNtpIntervalSeconds;
   const bool ntpOk = ntpWanted && timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok;
   yieldToSetup();
-  if (ntpOk) {
-    s.timeValid = true;
-    s.lastNtpSync = timesync::now();
-  }
+  if (ntpOk) ntpSynced(hadTime);
   const stock::Result result = fetchStocks(cfg);
   yieldToSetup();
   if (result.cancelled) sleepFor(0);
-  if (result.ok && result.serverTime && ntpWanted && !ntpOk) {
-    timesync::set(result.serverTime); s.timeValid = true; s.lastNtpSync = result.serverTime;
-  }
+  if (result.ok && result.serverTime && ntpWanted && !ntpOk) httpDateAdopted(result.serverTime);
   wifi::stop();
   now = timesync::now();
   if (!clockTrusted()) {
@@ -956,36 +1068,47 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   sleepUntilNextWake();
 }
 
-[[noreturn]] void weatherCycle(AppConfig& cfg, bool firstRun, bool alreadyConnected = false,
-                              bool manualRecovery = false, bool manualUpdate = false) {
+[[noreturn]] void weatherCycle(AppConfig& cfg, bool firstRun, bool manualUpdate = false) {
   button::setContext(button::Context::Updating);
   yieldToSetup();
   trace::path("weather");
   const kit::PageKind kind = kit::kindOf(st().page);
-  if (kind == kit::PageKind::Local) calendarCycle(cfg, firstRun, alreadyConnected);
-  if (kind == kit::PageKind::Stock) stockCycle(cfg, firstRun, alreadyConnected, manualUpdate || manualRecovery);
+  if (kind == kit::PageKind::Local) calendarCycle(cfg, firstRun);
+  if (kind == kit::PageKind::Stock) stockCycle(cfg, firstRun, manualUpdate);
   RetainedState& s = st();
   // Pressed back to the weather page within the update interval: the last
-  // download is still current, so it is shown right away without the radio.
-  WeatherData cached;
-  if (navigated && !alreadyConnected && clockTrusted() &&
-      snapshot::fresh(s.shown, timesync::now(), cfg.weatherHash(), s.sleepMinutes, cal::isoDate(cal::localDate(timesync::now()))) &&
-      snapshot::load(s.shown, cached)) {
-    showWeather(cfg, cached);
+  // download is still current, so it is shown right away without the radio
+  // (localWeather: as downloaded, the headline left out when offline).
+  if (navigated && clockTrusted() &&
+      snapshot::fresh(s.shown, timesync::now(), cfg.weatherHash(), s.sleepMinutes, cal::isoDate(cal::localDate(timesync::now())))) {
+    showWeather(cfg, localWeather(cfg));
     s.forceWeather = false;
     s.nextWeather = s.shown.fetchedAt + static_cast<uint32_t>(s.sleepMinutes) * 60U;
     sleepUntilNextWake();
   }
   uint32_t now = timesync::now();
 
+  // Nothing to download on this wake: a new day, a lost clock frame or a
+  // press onto this page while the saved network is missing is drawn from
+  // what the device has, without the radio. With a single page a press
+  // still retries the network at once.
+  if (!firstRun && clockTrusted()) {
+    const bool local = offlineWaiting(now) ? navigated || !manualUpdate
+                                           : !manualUpdate && !refreshDue(now) && weatherDayStale(now);
+    if (local) {
+      showOfflineIfNeeded(cfg);
+      sleepUntilNextWake();
+    }
+  }
+
   const bool blocked = backoff::weatherBlocked(s.weather, s.weatherHash, clockTrusted(), now);
   const bool rateLimited = s.weather.failureClass == static_cast<uint8_t>(weather::Failure::RateLimited);
   if (blocked && !offline::retryDue(s.offline, now) && (rateLimited || !manualUpdate)) {
-    if (alreadyConnected) wifi::stop();
-    if (manualRecovery || firstRun) {
-      if (manualRecovery) ui::drawConnectedWeatherFailed(canvas);
-      else ui::drawWeatherFailed(canvas);
+    if (firstRun) {
+      ui::drawWeatherFailed(canvas);
       showFrame(cfg.epdModel, false);
+    } else if (showOfflineIfNeeded(cfg)) {
+      sleepUntilNextWake();
     }
     ESP_LOGW(TAG, "Weather request deferred by backoff (class %u)", s.weather.failureClass);
     if (canUpdateClock()) {
@@ -996,26 +1119,29 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     sleepFor(wait ? (wait > 3600 ? 3600 : wait) : 60);
   }
 
-  if (!alreadyConnected) sampleSupply();
+  sampleSupply();
   ESP_LOGI(TAG, "Wi-Fi connect (SSID %u bytes)", unsigned(cfg.wifiSsid.size()));
-  const auto connection = alreadyConnected ? wifi::ConnectResult{wifi::ConnectStatus::Connected} :
-      wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
+  const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
   yieldToSetup();
   if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
   offline::recordAutomatic(s.offline, connection.status, timesync::now());
+  // The hourly retry of a missing network waits for the weather hours.
+  if (s.offline.mode == offline::Mode::Away) s.offline.retryAt += secondsUntilWindow(s.offline.retryAt);
   if (!connection.connected()) {
     wifi::stop();
     s.forceWeather = true;
-    if (s.offline.mode == offline::Mode::ButtonSleep) enterDormant();
-    if (s.offline.mode == offline::Mode::RetryPending) {
-      s.network = {};
-      waitOfflineRetry(false);
-      sleepFor(1);
-    }
-    backoff::recordNetworkFailure(s.network, clockTrusted(), timesync::now());
-    if (firstRun) {
+    const bool missing = s.offline.mode != offline::Mode::Normal;
+    if (missing) s.network = {};
+    else backoff::recordNetworkFailure(s.network, clockTrusted(), timesync::now());
+    // The clock keeps running offline; only a start without any time says so.
+    if (!showOfflineIfNeeded(cfg) && firstRun) {
       ui::drawWifiFailed(canvas);
       showFrame(cfg.epdModel, false);
+    }
+    if (missing) {
+      // A wake that started on the retry itself has not drawn this minute.
+      waitOfflineRetry(true);
+      sleepFor(1);
     }
     sleepUntilNetworkRetry();
   }
@@ -1024,16 +1150,14 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   // preventing an expired retry from clamping every sleep to zero.
   if (blocked && rateLimited) {
     wifi::stop();
+    if (showOfflineIfNeeded(cfg)) sleepUntilNextWake();
     sleepFor(canUpdateClock() ? secondsToNextMinute(timesync::now()) : weatherWaitSeconds(timesync::now()));
   }
   const bool hadTime = clockTrusted();
   const bool ntpWanted = !hadTime || now - s.lastNtpSync >= kNtpIntervalSeconds;
   const bool ntpOk = ntpWanted && timesync::syncNtp(kNtpTimeoutMs, button::cancellation()) == operation::Result::Ok;
   yieldToSetup();
-  if (ntpOk) {
-    s.timeValid = true;
-    s.lastNtpSync = timesync::now();
-  }
+  if (ntpOk) ntpSynced(hadTime);
   now = timesync::now();
 
   // TLS does not check certificate dates (MBEDTLS_HAVE_TIME_DATE is off), so
@@ -1050,7 +1174,7 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     // Apply the weather response clock before the extra news request, so its
     // elapsed time is not lost by setting an older HTTP Date after downloading.
     if (result.serverTime && ntpWanted && !ntpOk) {
-      timesync::set(result.serverTime); s.timeValid = true; s.lastNtpSync = result.serverTime; now = result.serverTime;
+      httpDateAdopted(result.serverTime); now = result.serverTime;
       if (!hadTime) { s.forceWeather = false; s.nextWeather = now + static_cast<uint32_t>(s.sleepMinutes) * 60U; }
     }
   }
@@ -1064,7 +1188,7 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
   }
   wifi::stop();
 
-  if (result.needsLocation && !s.portalAttempted && !manualRecovery) {
+  if (result.needsLocation && !s.portalAttempted) {
     s.portalAttempted = true;
     if (setup(cfg, true)) sleepUntilNextWake();
     firstRun = true;  // replace the now-closed portal with the weather error
@@ -1092,11 +1216,13 @@ bool setup(AppConfig& cfg, bool haveConfig, bool recovery = false) {
     // A failed fetch with a lost 2.9D clock frame retries on the network
     // schedule (1/2/10/60 min); a missing clock was already recorded above.
     if (usesDClock() && clockTrusted()) backoff::recordNetworkFailure(s.network, true, now);
-    // Keep the previous picture; only a fresh start shows the error page.
-    if (manualRecovery || firstRun) {
-      if (manualRecovery) ui::drawConnectedWeatherFailed(canvas);
-      else ui::drawWeatherFailed(canvas);
+    // Only a fresh start shows the error page. Otherwise the previous
+    // picture stays, unless the panel does not show this page as it should.
+    if (firstRun) {
+      ui::drawWeatherFailed(canvas);
       showFrame(cfg.epdModel, false);
+    } else {
+      showOfflineIfNeeded(cfg);
     }
   }
   sleepUntilNextWake();
@@ -1151,10 +1277,13 @@ extern "C" void app_main() {
   factoryActivated = false;
   supplySampled = false;
   navigated = false;
+  drawnClock = 0;
   power::begin();
   timesync::applyTimezone();
   const power::Wake wake = power::wakeReason();
   const bool retainedValid = retained::load(wake == power::Wake::DeepSleep);
+  // The RC slow clock gained time while asleep: take off the learned rate.
+  if (retainedValid && clockTrusted()) timesync::shiftUs(-drift::correctionUs(st().drift, timesync::nowUs()));
   health::begin(wake == power::Wake::PowerOn);
   // Left by the wake watchdog one second ago (see power::armWatchdog).
   const health::Fault pending = health::takePending();
@@ -1173,8 +1302,6 @@ extern "C" void app_main() {
   const uint8_t extraPresses = button::takeQueued();
   const bool pressed = event != button::Event::None;
   const bool explicitSetup = event == button::Event::Long;
-  const bool wasDormant = s.offline.mode == offline::Mode::ButtonSleep;
-  const bool manualRecovery = wasDormant && event == button::Event::Short && !s.setupRequired;
   const bool manualUpdate = event == button::Event::Short;
   trace::cause(wake == power::Wake::PowerOn ? "cold" : wake == power::Wake::Abnormal ? "abnormal" :
                wake == power::Wake::Brownout ? "brownout" : pressed ? "button" : "timer");
@@ -1226,16 +1353,10 @@ extern "C" void app_main() {
   // a brownout the voltage decides too, before anything draws current again.
   const bool resumed = supplyGate(wake != power::Wake::Brownout, brownouts);
   if (wake == power::Wake::Brownout && !pressed) faultSleep("brownout reset");
-  if ((wasDormant || s.setupRequired) && !pressed) sleepButtonOnly();
-  if (manualRecovery) {
-    button::setContext(button::Context::Updating);
-    ui::drawReconnecting(canvas);
-    showFrame(s.settingsValid ? s.model : unconfiguredModel(), false);
-    yieldToSetup();
-  }
+  if (s.setupRequired && !pressed) sleepButtonOnly();
 
   if (!pressed) waitOfflineRetry(true);
-  if (!pressed && !offline::retryDue(s.offline, timesync::now()) &&
+  if (!pressed && !offlineRetryDue(timesync::now()) &&
       retainedValid && s.settingsValid && clockTrusted()) minuteWake();
 
   // Everything from here on uses the radio or a full refresh.
@@ -1244,7 +1365,6 @@ extern "C" void app_main() {
   // Weather, recovery or portal: needs the filesystem and configuration.
   const bool fsOk = mountFilesystem();
   if (!fsOk) {
-    if (wasDormant) enterDormant();  // return to the existing button sleep
     s.offline = {};  // filesystem faults do not count as an absent saved SSID
     // Say so once on the panel (built-in glyphs need no font file) instead
     // of retrying every hour with nothing to see.
@@ -1272,32 +1392,13 @@ extern "C" void app_main() {
     // A short press shows the next page (a single page just refreshes). The
     // press that ends a low-battery stop is the "press the key" of that
     // notice: it brings back the page that was showing, without moving on.
-    if (manualUpdate && !resumed && !manualRecovery && !wasDormant && !s.setupRequired)
+    if (manualUpdate && !resumed && !s.setupRequired)
       advancePage(cfg, 1u + extraPresses);
   } else {
     ESP_LOGW(TAG, "no valid /config.json");
     if (wake != power::Wake::DeepSleep) printConfigIdentity(nullptr);
   }
   bool firstRun = !retainedValid;
-
-  if (manualRecovery && haveConfig) {
-    if (haveConfig) {
-      const auto connection = wifi::connect(cfg.wifiSsid, cfg.wifiPassword, s.wifiHint, button::cancellation());
-      yieldToSetup();
-      if (connection.status == wifi::ConnectStatus::Cancelled) sleepFor(0);
-      if (offline::afterManualConnection(connection.status) == offline::ManualAction::FetchWeather) {
-        s.offline = {};
-        s.network = {};
-        s.forceWeather = true;
-        weatherCycle(cfg, true, true, true, true);
-      }
-      wifi::stop();
-    }
-    // The portal validates the draft network/weather before its explicit Save;
-    // failed validation stays in this same bounded, user-operated window.
-    if (setup(cfg, haveConfig, true)) sleepUntilNextWake();
-    enterDormant();
-  }
 
   if (explicitSetup || s.setupRequired || !haveConfig || !cfg.weatherReady()) {
     if (setup(cfg, haveConfig)) sleepUntilNextWake();
@@ -1316,11 +1417,10 @@ extern "C" void app_main() {
       showFrame(haveConfig ? cfg.epdModel : unconfiguredModel(), false);
       sleepButtonOnly();
     }
-    if (wasDormant) enterDormant();
     firstRun = true;
     s.forceWeather = true;
     s.offline = {};
     armWakeBudget(kWakeBudgetMs);
   }
-  weatherCycle(cfg, firstRun, false, false, manualUpdate || explicitSetup);
+  weatherCycle(cfg, firstRun, manualUpdate || explicitSetup);
 }

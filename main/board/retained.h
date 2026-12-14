@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "net/wifi.h"
+#include "net/clock_drift.h"
 #include "net/offline_policy.h"
 #include "board/button_logic.h"
 #include "weather/backoff.h"
@@ -12,8 +13,9 @@
 
 struct RetainedState {
   // Clock
-  bool timeValid;          // system time came from NTP / HTTP Date
+  bool timeValid;          // system time came from NTP / HTTP Date / the phone
   uint32_t lastNtpSync;
+  ClockDrift drift;        // learned clock rate, taken off on every wake
   // Schedule
   bool forceWeather;       // fetch weather on the next wake regardless of interval
   uint32_t nextWeather;    // Unix time the next weather fetch is due
@@ -35,6 +37,7 @@ struct RetainedState {
   uint8_t batteryShown;    // battery bars last drawn + 1 (0: none yet)
   uint8_t page;            // Page shown; nextWeather is that page's next refresh
   WeatherSnapshot shown;   // last downloaded weather, for an instant page switch
+  int32_t weatherDay;      // local day (days since 1970) of the weather picture on the panel; 0: none
   bool storageNoticeShown; // the "resources damaged" page is on the panel
 };
 

@@ -28,6 +28,8 @@ uint32_t deviceNow = kNoon;
 int clockSets = 0;
 bool cancelled = false, stationUp = false;
 int connects = 0, fetches = 0, searches = 0, completes = 0, ntpSyncs = 0;
+uint32_t serverTime = 0;  // HTTP Date of the weather response (0: none)
+bool ntpFails = false;
 std::string lastConnectPassword, lastSearch;
 RetainedState state;
 std::map<std::string, httpd_uri_t> routes;
@@ -48,7 +50,7 @@ Reply call(const std::string& path, httpd_method_t method, const std::string& bo
 std::string dir() { return check::path("build/host-tests/portal-config"); }
 void reset() {
   monoMs = 0; deviceNow = kNoon; clockSets = 0; cancelled = stationUp = false;
-  connects = fetches = searches = completes = ntpSyncs = 0; lastConnectPassword.clear(); lastSearch.clear();
+  connects = fetches = searches = completes = ntpSyncs = 0; serverTime = 0; ntpFails = false; lastConnectPassword.clear(); lastSearch.clear();
   state = {}; state.timeValid = true; routes.clear(); errHandler = nullptr; steps.clear(); nextStep = 0;
   std::filesystem::remove_all(dir()); std::filesystem::create_directories(dir());
 }
@@ -108,7 +110,8 @@ namespace retained { RetainedState& state() { return audit::state; } }
 namespace timesync {
 uint32_t now() { return audit::deviceNow; }
 void set(uint32_t t) { audit::deviceNow = t; ++audit::clockSets; }
-operation::Result syncNtp(uint32_t, operation::Cancel) { ++audit::ntpSyncs; return operation::Result::Ok; }
+int64_t nowUs() { return static_cast<int64_t>(audit::deviceNow) * 1000000; }
+operation::Result syncNtp(uint32_t, operation::Cancel) { ++audit::ntpSyncs; return audit::ntpFails ? operation::Result::Failed : operation::Result::Ok; }
 }
 namespace wifi {
 bool startAccessPoint() { return true; }
@@ -124,6 +127,7 @@ ConnectResult connect(const std::string&, const std::string& password, WifiHint&
 namespace weather {
 Result fetch(const AppConfig& c, uint32_t now, uint32_t, operation::Cancel) {
   ++audit::fetches; Result r; r.ok = true; r.failure = Failure::None;
+  r.serverTime = audit::serverTime;
   r.data.date = localDate(now); r.data.city = "北京"; r.data.nowText = "晴"; r.data.nowTemp = "16";
   r.location = {c.locationId.empty() ? "101010100" : c.locationId, c.locationName.empty() ? "北京" : c.locationName};
   return r;
@@ -249,6 +253,32 @@ TEST(portal_contract_phone_time_never_replaces_trusted_clock) {
   });
   audit::run(saved, true);
   CHECK(audit::deviceNow == audit::kNoon && audit::clockSets == 0);
+}
+
+// A weather response's HTTP Date (one second, possibly cached) never replaces
+// a fresh NTP clock; a trusted clock that has gone long without NTP (offline
+// for weeks, minutes off) is synced again on connect.
+TEST(portal_contract_http_date_never_replaces_ntp_and_stale_clock_resyncs) {
+  AppConfig saved; saved.wifiSsid = "Home"; saved.wifiPassword = "correct-horse";
+  audit::reset(); audit::state.lastNtpSync = audit::kNoon - 60; audit::serverTime = audit::kNoon + 30;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] { CHECK(audit::ntpSyncs == 0 && audit::clockSets == 0 && audit::deviceNow == audit::kNoon); });
+  audit::run(saved, true);
+  audit::reset(); audit::state.lastNtpSync = audit::kNoon - 30 * 86400; audit::serverTime = audit::kNoon + 30;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] {
+    CHECK(audit::ntpSyncs == 1 && audit::state.lastNtpSync == audit::kNoon && audit::state.drift.anchorUnix == audit::kNoon);
+    CHECK(audit::clockSets == 0);  // the NTP clock, not the HTTP Date
+  });
+  audit::run(saved, true);
+  // A phone clock and no NTP: the HTTP Date replaces it, leaving no NTP anchor.
+  audit::reset(); audit::state.timeValid = false; audit::deviceNow = 1000; audit::serverTime = audit::kNoon + 30;
+  audit::ntpFails = true;
+  connectAndLocate(audit::kNoon);
+  audit::steps.push_back([] {
+    CHECK(audit::deviceNow == audit::kNoon + 30 && audit::state.timeValid && audit::state.drift.anchorUnix == 0);
+  });
+  audit::run(saved, true);
 }
 
 // Untrusted clock (cold boot without NTP): the phone time bootstraps it, the

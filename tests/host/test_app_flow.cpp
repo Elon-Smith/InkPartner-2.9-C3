@@ -20,6 +20,7 @@
 #include "epd/panel.h"
 #include "esp_littlefs.h"
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <stdexcept>
@@ -58,6 +59,12 @@ std::vector<health::Fault> faults;  // faultlog::record calls
 bool resetWatchdog;                 // power::resetWasWatchdog
 struct Kept{uint32_t hash,shownAt,until;};  // stock pictures by page (frame_cache fake)
 std::map<uint8_t,Kept> kept;int keptSaves;
+int64_t shiftedUs;     // timesync::shiftUs total (drift correction)
+int64_t ntpStepUs;     // timesync::lastStepUs
+WeatherData drawnWeather;  // last weather layout drawn
+bool portalPhoneClock;     // the setup page sends the phone clock
+uint32_t drawSeconds;      // time a clock refresh takes
+int32_t today(uint32_t t){auto d=cal::localDate(t);return cal::daysFromCivil(d.year,d.month,d.day);}
 void init(){
  input=button::Event::None; inputContext=button::Context::Normal; cancelConnect=cancelFetch=timerAlso=false;
  portalExit=portal::Exit::Timeout;
@@ -74,9 +81,12 @@ void init(){
  stockFetches=0;stockSeries=0;stockOk=true;
  kept.clear();keptSaves=0;
  faults.clear();resetWatchdog=false;health::begin(true);epd::mockPanelSleeps=0;epd::mockResets=0;
+ shiftedUs=ntpStepUs=0;drawnWeather={};portalPhoneClock=false;drawSeconds=0;
+ state.weatherDay=today(now);  // the panel shows today's weather picture
 }
 Sleep run(){try{app_main();}catch(Sleep s){return s;}throw std::runtime_error("app returned");}
-void dormant(){state.offline.mode=offline::Mode::ButtonSleep;state.clockFrameReady=false;gpio=true;input=button::Event::Short;}
+// The saved network was found missing twice: hourly retries, clock running.
+void away(){state.offline={offline::Mode::Away,now+3600};}
 }
 namespace retained {
 RetainedState& state(){return appfake::state;}
@@ -123,7 +133,8 @@ if(appfake::cancelConnect){appfake::input=button::Event::Long;appfake::cancelCon
 void stop(){appfake::radio=false;}bool running(){return appfake::radio;}std::string hotspotName(){return "EPD29-TEST";}
 }
 namespace timesync {
-void applyTimezone(){}uint32_t now(){return appfake::now;}void set(uint32_t t){appfake::now=t;}operation::Result syncNtp(uint32_t,operation::Cancel){return appfake::ntpOk?operation::Result::Ok:operation::Result::Failed;}
+void applyTimezone(){}uint32_t now(){return appfake::now;}void set(uint32_t t){appfake::now=t;}
+int64_t nowUs(){return static_cast<int64_t>(appfake::now)*1000000;}void shiftUs(int64_t d){appfake::shiftedUs+=d;}int64_t lastStepUs(){return appfake::ntpStepUs;}operation::Result syncNtp(uint32_t,operation::Cancel){return appfake::ntpOk?operation::Result::Ok:operation::Result::Failed;}
 LocalTime local(uint32_t t){uint32_t day=(t-appfake::epoch)%86400;return {int(day/3600),int(day%3600/60),int(day%60)};}
 }
 namespace weather {Result fetch(const AppConfig&,uint32_t,uint32_t,operation::Cancel){++appfake::fetches;Result r;
@@ -137,22 +148,19 @@ HttpResponse httpsNewsGet(uint32_t budget,const HttpStream& stream,operation::Ca
  r.status=200;r.transportOk=stream.consume(stream.context,body.data(),body.size())==HttpBodyAction::Complete;return r;
 }
 namespace portal {
-Exit run(AppConfig& cfg,bool,const char*,uint32_t timeout,Complete complete,Ready ready,operation::Cancel){++appfake::portals;appfake::portalModel=cfg.epdModel;appfake::portalTimeout=timeout;appfake::portalReady=true;appfake::radio=true;if(ready)ready();appfake::now+=timeout/1000;if(appfake::saved&&complete)complete(cfg,{});appfake::portalReady=false;appfake::radio=false;return appfake::saved?Exit::Saved:appfake::portalExit;}
+Exit run(AppConfig& cfg,bool,const char*,uint32_t timeout,Complete complete,Ready ready,operation::Cancel){++appfake::portals;if(appfake::portalPhoneClock)appfake::state.timeValid=true;appfake::portalModel=cfg.epdModel;appfake::portalTimeout=timeout;appfake::portalReady=true;appfake::radio=true;if(ready)ready();appfake::now+=timeout/1000;if(appfake::saved&&complete)complete(cfg,{});appfake::portalReady=false;appfake::radio=false;return appfake::saved?Exit::Saved:appfake::portalExit;}
 }
 namespace ui {
 bool messageFits(const epd::Canvas&,bool,const std::string& t){return t!="TOO-LONG";}
-void drawClockDigits(epd::Canvas&,const char*){++appfake::clockDraws;}void clearClockArea(epd::Canvas&){}
-void drawWeatherWithClock(epd::Canvas&,const WeatherData& w,const char*){appfake::pages.push_back("weather-clock");appfake::displayedMessage=w.message;}
-void drawWeatherOnly(epd::Canvas&,const WeatherData& w){appfake::pages.push_back("weather-only");appfake::displayedMessage=w.message;}
+void drawClockDigits(epd::Canvas&,const char*){++appfake::clockDraws;appfake::now+=appfake::drawSeconds;}void clearClockArea(epd::Canvas&){}
+void drawWeatherWithClock(epd::Canvas&,const WeatherData& w,const char*){appfake::pages.push_back("weather-clock");appfake::displayedMessage=w.message;appfake::drawnWeather=w;}
+void drawWeatherOnly(epd::Canvas&,const WeatherData& w){appfake::pages.push_back("weather-only");appfake::displayedMessage=w.message;appfake::drawnWeather=w;}
 void drawWeatherFailed(epd::Canvas&){appfake::pages.push_back("weather-failed");}
 void drawWifiFailed(epd::Canvas&){appfake::pages.push_back("wifi-failed");}
 bool drawPortal(epd::Canvas&,const std::string&){CHECK(appfake::portalReady);appfake::pages.push_back("portal");return true;}
 void drawPortalEnded(epd::Canvas&){appfake::pages.push_back("portal-ended");}
-void drawSleeping(epd::Canvas&){appfake::pages.push_back("sleeping");}
 void drawLowBattery(epd::Canvas&){appfake::pages.push_back("low-battery");}
 void drawStorageFault(epd::Canvas&){appfake::pages.push_back("storage-fault");}
-void drawReconnecting(epd::Canvas&,bool){appfake::pages.push_back("connecting");}
-void drawConnectedWeatherFailed(epd::Canvas&){appfake::pages.push_back("internet-failed");}
 void drawBatteryIcon(epd::Canvas&,uint8_t bars){appfake::icons.push_back({bars,appfake::pages.empty()?std::string():appfake::pages.back()});}
 }
 namespace ui {
@@ -180,14 +188,37 @@ int esp_vfs_littlefs_register(const esp_vfs_littlefs_conf_t* cfg){++appfake::mou
 int esp_littlefs_info(const char*,size_t* total,size_t* used){*total=*used=0;return 0;}
 int64_t esp_timer_get_time(){return static_cast<int64_t>(appfake::now)*1000000;}
 void vTaskDelay(unsigned){}
-TEST(app_missing_network_waits_five_minutes_across_weather_hours) {
+TEST(app_missing_network_rechecks_then_keeps_clock_and_retries_hourly) {
  using namespace appfake;init();cfg.endHour=state.endHour=10;connections={wifi::ConnectStatus::NetworkNotFound,wifi::ConnectStatus::NetworkNotFound};
  auto sleep=run();CHECK(!sleep.button);CHECK(connects==1);CHECK(state.offline.mode==offline::Mode::RetryPending);auto due=state.offline.retryAt;int firstMounts=mounts;
  while(now+sleep.seconds<due){now+=sleep.seconds;sleep=run();CHECK(connects==1);CHECK(mounts==firstMounts);CHECK(!sleep.button);CHECK(sleep.seconds>0);}
- now=due;sleep=run();CHECK(sleep.button);CHECK(connects==2);CHECK(state.offline.mode==offline::Mode::ButtonSleep);CHECK(pages.back()=="sleeping");CHECK(clockDraws>0);CHECK(fetches==0);
+ // The second miss no longer ends in "sleeping": the clock keeps running and
+ // the next try waits an hour, here for the weather hours to open again.
+ now=due;sleep=run();CHECK(!sleep.button);CHECK(connects==2);CHECK(state.offline.mode==offline::Mode::Away);CHECK(fetches==0);
+ CHECK(state.clockFrameReady);CHECK(sleep.seconds>0&&sleep.seconds<=61);
+ CHECK(state.offline.retryAt==epoch+86400);  // 10:00 closed the hours: next opening, 00:00
+ const int draws=clockDraws;firstMounts=mounts;
+ for(int i=0;i<5;++i){now+=sleep.seconds;sleep=run();CHECK(!sleep.button);CHECK(sleep.seconds<=61);}
+ CHECK(connects==2);CHECK(mounts==firstMounts);CHECK(clockDraws==draws+5);
+ // The hourly try: still missing, the next one an hour on, nothing waits for a press.
+ const size_t shownPages=pages.size();
+ now=state.offline.retryAt;connections={wifi::ConnectStatus::NetworkNotFound};sleep=run();
+ CHECK(!sleep.button);CHECK(connects==3);CHECK(state.offline.mode==offline::Mode::Away);CHECK(state.offline.retryAt==now+3600);
+ // That try fell on a new day: the page is redrawn in full, with its minute.
+ CHECK(pages.size()==shownPages+1&&pages.back()=="weather-clock");CHECK(clockDraws==draws+5);
+}
+TEST(app_offline_retry_wake_draws_its_minute_once) {
+ using namespace appfake;
+ // The wake starts on the retry itself: the minute is drawn after the miss.
+ init();away();now=state.offline.retryAt;connections={wifi::ConnectStatus::NetworkNotFound};auto sleep=run();
+ CHECK(connects==1);CHECK(clockDraws==1);CHECK(pages.empty());CHECK(state.offline.retryAt==now+3600);CHECK(sleep.seconds>0&&sleep.seconds<=61);
+ // The retry fell due while the wake drew its minute: no second refresh.
+ init();away();state.offline.retryAt=now+1;drawSeconds=1;connections={wifi::ConnectStatus::NetworkNotFound};sleep=run();
+ CHECK(connects==1);CHECK(clockDraws==1);CHECK(pages.empty());CHECK(sleep.seconds>0&&sleep.seconds<=61);
 }
 TEST(app_cold_unknown_time_and_lost_clock_frame_wait_without_inventing_time) {
- using namespace appfake;init();valid=false;reset=power::Wake::PowerOn;connections={wifi::ConnectStatus::NetworkNotFound};auto sleep=run();CHECK(sleep.seconds==300);CHECK(clockDraws==0);CHECK(pages.empty());
+ using namespace appfake;init();valid=false;reset=power::Wake::PowerOn;connections={wifi::ConnectStatus::NetworkNotFound};auto sleep=run();CHECK(sleep.seconds==300);CHECK(clockDraws==0);
+ CHECK((pages==std::vector<std::string>{"wifi-failed"}));CHECK(!sleep.button);
  init();state.offline={offline::Mode::RetryPending,now+300};state.clockFrameReady=false;state.timeValid=false;sleep=run();CHECK(sleep.seconds==300);CHECK(connects==0);CHECK(mounts==0);CHECK(clockDraws==0);
 }
 TEST(app_nonabsence_retry_resumes_old_backoff) {
@@ -196,16 +227,23 @@ TEST(app_nonabsence_retry_resumes_old_backoff) {
   init();state.offline={offline::Mode::RetryPending,now};connections={result};auto sleep=run();CHECK(!sleep.button);CHECK(state.offline.mode==offline::Mode::Normal);CHECK(state.network.failures==1);CHECK(portals==0);
  }
 }
-TEST(app_manual_reconnect_timeout_and_release_flow) {
- using namespace appfake;init();dormant();connections={wifi::ConnectStatus::NetworkNotFound};auto sleep=run();CHECK(sleep.button);CHECK(portalTimeout==300000);CHECK((pages==std::vector<std::string>{"connecting","portal","sleeping"}));CHECK(!state.clockFrameReady);
- init();dormant();state.button.waitingForRelease=true;sleep=run();CHECK(sleep.button);CHECK(connects==0);CHECK(portals==0);CHECK(pages.empty());CHECK(mounts==0);
+TEST(app_away_single_page_press_retries_at_once_without_portal) {
+ using namespace appfake;init();away();gpio=true;input=button::Event::Short;connections={wifi::ConnectStatus::NetworkNotFound};
+ auto sleep=run();CHECK(!sleep.button);CHECK(connects==1);CHECK(portals==0);CHECK(state.offline.mode==offline::Mode::Away);
+ CHECK(state.offline.retryAt==now+3600);CHECK(state.clockFrameReady);CHECK(pages.empty());CHECK(sleep.seconds<=61);
 }
-TEST(app_manual_internet_failure_never_opens_portal) {
- using namespace appfake;init();dormant();connections={wifi::ConnectStatus::Connected};auto sleep=run();CHECK(!sleep.button);CHECK(connects==1);CHECK(fetches==1);CHECK(portals==0);CHECK(state.offline.mode==offline::Mode::Normal);CHECK(pages.front()=="connecting");CHECK(pages.back()=="internet-failed");CHECK(!state.clockFrameReady);
+TEST(app_away_press_with_network_back_fetches_and_never_opens_portal) {
+ using namespace appfake;init();away();gpio=true;input=button::Event::Short;connections={wifi::ConnectStatus::Connected};
+ auto sleep=run();CHECK(!sleep.button);CHECK(connects==1);CHECK(fetches==1);CHECK(portals==0);CHECK(state.offline.mode==offline::Mode::Normal);
+ // The download failed: the weather picture of today stays, with its clock.
+ CHECK(pages.empty());CHECK(state.clockFrameReady);
+ init();away();fetchOk=true;now=state.offline.retryAt;connections={wifi::ConnectStatus::Connected};
+ sleep=run();CHECK(connects==1);CHECK(fetches==1);CHECK(state.offline.mode==offline::Mode::Normal);CHECK(pages.back()=="weather-clock");
 }
-TEST(app_manual_saved_setup_restores_clock_and_fs_fault_keeps_button) {
- using namespace appfake;init();dormant();saved=true;connections={wifi::ConnectStatus::NetworkNotFound};auto sleep=run();CHECK(!sleep.button);CHECK(state.offline.mode==offline::Mode::Normal);CHECK(state.clockFrameReady);CHECK(pages.back()=="weather-clock");
- init();dormant();fsOk=false;sleep=run();CHECK(sleep.button);CHECK(connects==0);CHECK(portals==0);CHECK(pages.back()=="sleeping");
+TEST(app_away_fs_fault_shows_notice_and_keeps_timer) {
+ using namespace appfake;init();away();fsOk=false;gpio=true;input=button::Event::Short;auto sleep=run();
+ CHECK(!sleep.button);CHECK(sleep.seconds==3600);CHECK(connects==0);CHECK(portals==0);CHECK(pages.back()=="storage-fault");
+ CHECK(state.offline.mode==offline::Mode::Normal);
 }
 TEST(app_second_attempt_success_restores_weather_outside_hours) {
  using namespace appfake;init();now+=600;cfg.endHour=state.endHour=10;state.offline={offline::Mode::RetryPending,now};fetchOk=true;
@@ -215,9 +253,6 @@ TEST(app_normal_held_button_opens_setup_only_once) {
  using namespace appfake;init();pressed=true;input=button::Event::Long;saved=true;auto sleep=run();CHECK(portals==1);CHECK(state.button.waitingForRelease);CHECK(!sleep.button);
  now+=sleep.seconds;sleep=run();CHECK(portals==1);CHECK(connects==0);CHECK(!sleep.button);
  pressed=false;now+=sleep.seconds;run();CHECK(!state.button.waitingForRelease);CHECK(portals==1);
-}
-TEST(app_sleep_panel_fault_still_keeps_button_recovery) {
- using namespace appfake;init();dormant();epd::mockPanelTimeout=true;auto sleep=run();CHECK(sleep.button);CHECK(connects==0);CHECK(portals==0);CHECK(!state.clockFrameReady);
 }
 TEST(app_automatic_fs_fault_does_not_enter_missing_network_sleep) {
  using namespace appfake;init();fsOk=false;state.offline={offline::Mode::RetryPending,now};auto sleep=run();
@@ -238,10 +273,10 @@ TEST(app_short_refresh_obeys_rate_limit) {
  state.weather={static_cast<uint8_t>(weather::Failure::RateLimited),1,now+300,1};
  run();CHECK(connects==0);CHECK(fetches==0);CHECK(portals==0);
 }
-TEST(app_long_from_normal_or_dormant_opens_ten_minutes_without_connect) {
+TEST(app_long_from_normal_or_offline_opens_ten_minutes_without_connect) {
  using namespace appfake;
- for(bool sleepFirst:{false,true}) {
-  init();if(sleepFirst)dormant();input=button::Event::Long;saved=true;
+ for(bool offline:{false,true}) {
+  init();if(offline)away();input=button::Event::Long;saved=true;
   run();CHECK(portals==1);CHECK(portalTimeout==600000);CHECK(connects==0);CHECK(state.offline.mode==offline::Mode::Normal);
  }
 }
@@ -266,12 +301,15 @@ TEST(app_unconfigured_pages_probe_panel_and_preselect_a01) {
  connections={wifi::ConnectStatus::Connected};
  run();CHECK(portalModel==0);CHECK(epd::mockDetectCalls==0);
 }
-TEST(app_cancel_portal_restores_original_config_or_dormancy) {
+TEST(app_cancel_portal_restores_original_config_or_offline_clock) {
  using namespace appfake;init();input=button::Event::Long;portalExit=portal::Exit::Cancelled;
  connections={wifi::ConnectStatus::Connected};fetchOk=true;
  auto sleep=run();CHECK(!sleep.button);CHECK(fetches==1);CHECK(pages.back()=="weather-clock");
- init();dormant();input=button::Event::Long;portalExit=portal::Exit::Cancelled;
- sleep=run();CHECK(sleep.button);CHECK(connects==0);CHECK(pages.back()=="sleeping");
+ // Offline: leaving setup tries the network once more, then the weather page
+ // is drawn from what the device has, with its clock.
+ init();away();input=button::Event::Long;portalExit=portal::Exit::Cancelled;connections={wifi::ConnectStatus::NetworkNotFound};
+ sleep=run();CHECK(!sleep.button);CHECK(connects==1);CHECK(state.offline.mode==offline::Mode::RetryPending);
+ CHECK(pages.back()=="weather-clock");CHECK(state.clockFrameReady);
 }
 TEST(app_network_cancel_handoffs_without_failure_or_recursive_portal) {
  using namespace appfake;
@@ -431,6 +469,18 @@ TEST(app_short_press_cycles_to_calendar_without_radio) {
  CHECK(state.page==uint8_t(Page::Weather));CHECK(fetches==1);CHECK(pages.back()=="weather-clock");CHECK(state.showTime==1);
 }
 
+TEST(app_wake_just_before_a_refresh_sleeps_only_to_it) {
+ // The drift correction makes a long sleep end a little early: the page
+ // refreshes when it is due, not a minute later.
+ using namespace appfake;init();
+ cfg.pages={uint8_t(Page::Calendar)};state.page=uint8_t(Page::Calendar);state.showTime=0;state.lastNtpSync=now;
+ state.forceWeather=false;state.nextWeather=now+1;
+ auto sleep=run();CHECK(pages.empty());CHECK(sleep.seconds==1);
+ now+=sleep.seconds;run();CHECK(pages.back()=="calendar");CHECK(connects==0);
+ // Overdue but held back (outside the weather hours) still waits a minute at least.
+ init();cfg.showTime=state.showTime=0;cfg.startHour=state.startHour=12;state.forceWeather=false;state.nextWeather=now-5;
+ sleep=run();CHECK(connects==0);CHECK(sleep.seconds>=60);
+}
 TEST(app_calendar_syncs_time_once_a_day) {
  using namespace appfake;init();
  cfg.pages={uint8_t(Page::Calendar)};state.page=uint8_t(Page::Calendar);state.lastNtpSync=now-25*3600;
@@ -686,4 +736,127 @@ TEST(app_unmountable_resources_show_a_notice_once) {
  // Mounting again clears the notice state.
  fsOk=true;fetchOk=true;connections={wifi::ConnectStatus::Connected};now+=3600;run();
  CHECK(!state.storageNoticeShown&&fetches==1);
+}
+
+// ---- Long offline use (2026-12-12): no button-only sleep, local redraws.
+namespace appfake {
+// A download of today, as kept in RTC (snapshot::store).
+void keepWeather(){
+ WeatherData w;w.city="测试";w.date=cal::isoDate(cal::localDate(now));w.dateLine=w.date+" 周三";w.message="中新：要闻";
+ w.nowTemp="12";w.nowHumidity="40";w.airQuality="优";w.nowIcon=1;
+ w.today.tempMin="5";w.today.tempMax="15";w.today.textDay=w.today.textNight="晴";
+ w.tomorrow.tempMin="3";w.tomorrow.tempMax="9";w.tomorrow.textDay="小雨";w.tomorrow.textNight="阴";w.tomorrow.iconDay=20;
+ snapshot::store(state.shown,w,now,1);
+}
+}
+TEST(app_midnight_redraws_weather_from_snapshot_without_radio) {
+ using namespace appfake;
+ // 0: offline, 1: online but not due, 2: online with a custom footer,
+ // 3: online, downloaded half an hour before midnight
+ for(int mode=0;mode<4;++mode) {
+  init();customfake::reset();
+  const uint32_t midnight=cal::nextLocalMidnight(now);
+  if(mode==3)now=midnight-1800;
+  keepWeather();
+  strcpy(state.news.title,"今日综合要闻");state.news.publishedAt=now-3600;
+  state.forceWeather=false;state.nextWeather=midnight+3600;
+  if(mode==0)state.offline={offline::Mode::Away,midnight+1800};
+  // A stock page's failure (shared backoff record, other hash) is not "offline".
+  if(mode==1)state.weather={static_cast<uint8_t>(weather::Failure::Transient),1,midnight+3600,7};
+  if(mode==2)customfake::footer="明天交作业";
+  now=midnight+5;
+  auto sleep=run();
+  CHECK(connects==0);CHECK(fetches==0);CHECK(newsRequests==0);CHECK(!sleep.button);
+  CHECK((pages==std::vector<std::string>{"weather-clock"}));CHECK(state.clockFrameReady);
+  CHECK(drawnWeather.date==cal::isoDate(cal::localDate(now)));CHECK(state.weatherDay==today(now));
+  // Yesterday's "tomorrow" is today's forecast; what is not known shows "--".
+  CHECK(drawnWeather.today.textDay=="小雨");CHECK(drawnWeather.today.tempMin=="3");CHECK(drawnWeather.today.iconDay==20);
+  CHECK(drawnWeather.tomorrow.tempMin=="--");CHECK(drawnWeather.tomorrow.iconDay==kNoWeatherIcon);
+  // Current conditions only while the download is within the update interval.
+  CHECK(drawnWeather.nowTemp==(mode==3?"12":"--"));CHECK(drawnWeather.airQuality==(mode==3?"优":"--"));
+  CHECK(drawnWeather.nowIcon==(mode==3?1:kNoWeatherIcon));CHECK(drawnWeather.city=="测试");
+  // Offline the headline line is empty; online the cached headline (under
+  // 24 h) stays; a custom footer is local and always shown.
+  CHECK(displayedMessage==(mode==0?"":mode==2?"明天交作业":"中新：今日综合要闻"));
+  // The snapshot keeps its download day for the next shift.
+  CHECK(std::string(state.shown.date)==cal::isoDate(cal::localDate(midnight-60)));
+  // The next minute is an ordinary clock update.
+  now+=sleep.seconds;const int draws=clockDraws;sleep=run();CHECK(pages.size()==1);CHECK(clockDraws==draws+1);
+ }
+ customfake::reset();
+}
+TEST(app_weather_only_layout_wakes_for_midnight) {
+ using namespace appfake;init();cfg.showTime=state.showTime=0;state.clockFrameReady=false;
+ state.forceWeather=false;state.nextWeather=now+86400;
+ now=cal::nextLocalMidnight(now)-600;auto sleep=run();
+ CHECK(connects==0);CHECK(sleep.seconds==605);
+ now+=sleep.seconds;sleep=run();CHECK(connects==0);CHECK(pages.back()=="weather-only");CHECK(state.weatherDay==today(now));
+}
+TEST(app_offline_press_onto_weather_page_draws_without_radio) {
+ using namespace appfake;
+ auto onCalendar=[]{init();cfg.pages={uint8_t(Page::Calendar),uint8_t(Page::Weather)};state.page=uint8_t(Page::Calendar);
+                    state.showTime=0;state.weatherDay=0;state.clockFrameReady=false;gpio=true;input=button::Event::Short;};
+ // Downloaded within the interval: the instant page switch, but offline the
+ // headline line is empty.
+ onCalendar();keepWeather();away();
+ auto sleep=run();CHECK(state.page==uint8_t(Page::Weather));CHECK(connects==0);CHECK(!sleep.button);
+ CHECK((pages==std::vector<std::string>{"weather-clock"}));CHECK(drawnWeather.nowTemp=="12");CHECK(displayedMessage.empty());
+ // Downloaded today but older than the interval: the weather as it was, no headline.
+ onCalendar();now-=2*3600;keepWeather();now+=2*3600;away();
+ sleep=run();CHECK(connects==0);CHECK((pages==std::vector<std::string>{"weather-clock"}));CHECK(state.clockFrameReady);
+ CHECK(drawnWeather.nowTemp=="12");CHECK(drawnWeather.today.textDay=="晴");CHECK(displayedMessage.empty());
+ // Status unknown (not marked offline): the press tries the network, and on
+ // failure still replaces the previous page.
+ onCalendar();connections={wifi::ConnectStatus::NetworkNotFound};
+ sleep=run();CHECK(connects==1);CHECK(pages.back()=="weather-clock");CHECK(state.offline.mode==offline::Mode::RetryPending);
+ CHECK(drawnWeather.nowTemp=="--");
+}
+TEST(app_offline_lost_clock_frame_is_rebuilt_locally) {
+ using namespace appfake;init();away();state.clockFrameReady=false;
+ auto sleep=run();CHECK(connects==0);CHECK(pages.back()=="weather-clock");CHECK(state.clockFrameReady);CHECK(sleep.seconds<=61);
+ now+=sleep.seconds;const int draws=clockDraws;sleep=run();CHECK(pages.size()==1);CHECK(clockDraws==draws+1);CHECK(connects==0);
+}
+TEST(app_offline_calendar_skips_daily_sync_until_the_retry) {
+ using namespace appfake;init();cfg.pages={uint8_t(Page::Calendar)};state.page=uint8_t(Page::Calendar);state.showTime=0;
+ state.lastNtpSync=now-25*3600;away();state.forceWeather=false;state.nextWeather=now;
+ run();CHECK(connects==0);CHECK(pages.back()=="calendar");CHECK(state.offline.mode==offline::Mode::Away);
+ init();cfg.pages={uint8_t(Page::Calendar)};state.page=uint8_t(Page::Calendar);state.showTime=0;
+ state.lastNtpSync=now-25*3600;state.offline={offline::Mode::Away,now};state.forceWeather=false;state.nextWeather=now;
+ connections={wifi::ConnectStatus::Connected};
+ run();CHECK(connects==1);CHECK(pages.back()=="calendar");CHECK(state.offline.mode==offline::Mode::Normal);CHECK(state.lastNtpSync==now);
+}
+TEST(app_stock_page_press_without_network_shows_failure) {
+ using namespace appfake;init();cfg.pages={uint8_t(Page::Weather),uint8_t(Page::StockChart)};cfg.stocks={"sh600519"};
+ state.page=uint8_t(Page::Weather);gpio=true;input=button::Event::Short;connections={wifi::ConnectStatus::NetworkNotFound};
+ run();CHECK(state.page==uint8_t(Page::StockChart));CHECK(connects==1);CHECK(stockFetches==0);CHECK(pages.back()=="stock-failed");
+}
+TEST(app_phone_clock_from_setup_runs_offline_after_power_loss) {
+ using namespace appfake;
+ for(bool phone:{true,false}) {
+  init();valid=false;reset=power::Wake::PowerOn;input=button::Event::Long;gpio=true;
+  portalExit=portal::Exit::Cancelled;portalPhoneClock=phone;connections={wifi::ConnectStatus::NetworkNotFound};
+  auto sleep=run();CHECK(portals==1);CHECK(connects==1);CHECK(!sleep.button);CHECK(state.timeValid==phone);
+  if(phone){CHECK(pages.back()=="weather-clock");CHECK(state.clockFrameReady);CHECK(drawnWeather.nowTemp=="--");CHECK(sleep.seconds<=61);}
+  else{CHECK(pages.back()=="wifi-failed");CHECK(!state.clockFrameReady);}
+ }
+}
+TEST(app_learned_clock_rate_is_taken_off_on_every_wake) {
+ using namespace appfake;init();state.forceWeather=false;state.nextWeather=now+3600;
+ state.drift.ppm=1000;state.drift.appliedUs=static_cast<int64_t>(now-60)*1000000;
+ run();CHECK(shiftedUs==-60000);CHECK(clockDraws==1);CHECK(state.drift.appliedUs==static_cast<int64_t>(now)*1000000-60000);
+ // Not on a clock that is not trusted.
+ init();state.timeValid=false;state.drift.ppm=1000;state.drift.appliedUs=static_cast<int64_t>(now-60)*1000000;
+ state.offline={offline::Mode::RetryPending,now+300};run();CHECK(shiftedUs==0);
+}
+TEST(app_ntp_step_teaches_the_rate_and_http_date_forgets_the_anchor) {
+ using namespace appfake;init();fetchOk=true;connections={wifi::ConnectStatus::Connected};
+ state.lastNtpSync=now-6*3600;state.drift.anchorUnix=now-6*3600;ntpStepUs=21600000;  // 21.6 s fast in 6 h
+ run();CHECK(state.drift.ppm==1000);CHECK(state.drift.samples==1);CHECK(state.drift.anchorUnix==now);CHECK(state.lastNtpSync==now);
+ // NTP failed and the HTTP Date set the clock: the rate stays, the anchor goes.
+ init();fetchOk=true;ntpOk=false;serverTime=now+30;connections={wifi::ConnectStatus::Connected};
+ state.lastNtpSync=now-6*3600;state.drift.anchorUnix=now-6*3600;state.drift.ppm=900;
+ run();CHECK(state.drift.anchorUnix==0);CHECK(state.drift.ppm==900);CHECK(state.lastNtpSync==serverTime);
+ // A first sync of an untrusted clock only starts the measurement.
+ init();valid=false;reset=power::Wake::PowerOn;fetchOk=true;connections={wifi::ConnectStatus::Connected};ntpStepUs=5000000;
+ run();CHECK(state.drift.ppm==0);CHECK(state.drift.anchorUnix==now);CHECK(state.timeValid);
 }

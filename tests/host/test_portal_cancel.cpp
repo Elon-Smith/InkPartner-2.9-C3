@@ -71,7 +71,7 @@ int httpd_req_get_url_query_str(httpd_req_t*,char*,size_t){return ESP_FAIL;}
 int httpd_query_key_value(const char*,const char*,char*,size_t){return ESP_FAIL;}
 namespace retained {RetainedState& state(){return portalfake::state;}}
 namespace timesync {
-uint32_t now(){return 1700000000;}void set(uint32_t){}
+uint32_t now(){return 1700000000;}void set(uint32_t){}int64_t nowUs(){return 1700000000LL*1000000;}
 operation::Result syncNtp(uint32_t,operation::Cancel){return operation::Result::Ok;}
 }
 namespace wifi {

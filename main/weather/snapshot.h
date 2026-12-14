@@ -28,5 +28,15 @@ bool load(const WeatherSnapshot& in, WeatherData& out);
 // Usable for `now`: same area, same local day (`isoToday`), downloaded less
 // than `maxAgeMinutes` ago (the weather update interval).
 bool fresh(const WeatherSnapshot& s, uint32_t now, uint32_t hash, uint16_t maxAgeMinutes, const std::string& isoToday);
+// The weather page drawn without a download (offline, or a new day before
+// the next update): date, weekday and lunar date of `isoToday`; the weather
+// of a snapshot downloaded today as it was; one downloaded yesterday moved
+// on a day (its "tomorrow" becomes today, the rest "--", except the current
+// conditions while `recent`: downloaded within the update interval);
+// anything older, from another area, or no snapshot: "--" under `city`.
+// A download dated after `isoToday` (the clock was set back) counts as today's.
+// The message line is left empty. The snapshot itself is not changed.
+WeatherData offline(const WeatherSnapshot& s, uint32_t hash, const std::string& city, const std::string& isoToday,
+                    bool recent = false);
 
 }  // namespace snapshot

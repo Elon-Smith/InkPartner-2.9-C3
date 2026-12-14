@@ -17,12 +17,18 @@ using epd::Font;
 // One-character string holding an icon glyph code. Code 0 yields "" and draws
 // nothing, exactly as the original String(char(code)) did.
 std::string iconText(int iconIndex) {
+  if (iconIndex == kNoWeatherIcon) return std::string();
   const char code = static_cast<char>(weather::glyphForIcon(iconIndex));
   return code ? std::string(1, code) : std::string();
 }
 
 void text(Canvas& c, int x, int y, const std::string& s) {
   c.drawText(static_cast<int16_t>(x), static_cast<int16_t>(y), s.c_str());
+}
+
+// A forecast icon; nothing for weather that is not known.
+void glyph(Canvas& c, int x, int y, int iconIndex) {
+  if (iconIndex != kNoWeatherIcon) c.drawGlyph(static_cast<int16_t>(x), static_cast<int16_t>(y), weather::glyphForIcon(iconIndex));
 }
 
 std::string dayLine(const char* label, const DayForecast& day) {
@@ -68,14 +74,14 @@ void drawWeatherWithClock(Canvas& c, const WeatherData& w, const char digits[4])
   text(c, 68, 32, dayLine("今天", w.today));
   text(c, 80, 32, conditions(w.today));
   c.setFont(Font::Icon32);
-  c.drawGlyph(65, 0, weather::glyphForIcon(w.today.iconDay));
+  glyph(c, 65, 0, w.today.iconDay);
   c.drawXLine(0, 125, 63);
 
   c.setFont(Font::Text12);
   text(c, 98, 32, dayLine("明天", w.tomorrow));
   text(c, 110, 32, conditions(w.tomorrow));
   c.setFont(Font::Icon32);
-  c.drawGlyph(95, 0, weather::glyphForIcon(w.tomorrow.iconDay));
+  glyph(c, 95, 0, w.tomorrow.iconDay);
   c.drawXLine(0, 125, 95);
 
   c.setFont(Font::Text12);
@@ -101,10 +107,10 @@ void drawWeatherOnly(Canvas& c, const WeatherData& w) {
   c.clear();
   c.setScale(1);
   c.setFont(Font::Icon80);
-  c.drawGlyph(0, 16, weather::glyphForIcon(w.nowIcon));
+  glyph(c, 0, 16, w.nowIcon);
   c.setFont(Font::Icon32);
-  c.drawGlyph(0, 113, weather::glyphForIcon(w.today.iconDay));
-  c.drawGlyph(28, 113, weather::glyphForIcon(w.tomorrow.iconDay));
+  glyph(c, 0, 113, w.today.iconDay);
+  glyph(c, 28, 113, w.tomorrow.iconDay);
   c.drawXLine(114, 295, 30);
   c.drawXLine(114, 295, 57);
 
