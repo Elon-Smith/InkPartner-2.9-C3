@@ -102,6 +102,28 @@ def load_package(check_source=True):
         raise RuntimeError('固件源码已变化。请运行 tools/prepare_quick_flash.ps1 更新烧录包一次；日常烧录无需编译。')
     return folder, manifest
 
+def prune_packages(current, root=None):
+    """Remove every package folder except `current`, including leftovers of failed runs."""
+    root = Path(root or ROOT / 'build/quick-flash-packages')
+    removed = 0
+    for entry in root.iterdir():
+        if entry.is_dir() and entry.resolve() != Path(current).resolve():
+            shutil.rmtree(entry)
+            removed += 1
+    return removed
+
+def host_cc():
+    """Native gcc for the resource checker: WEATHER_HOST_CC, the gcc next to the
+    host-test g++ (WEATHER_HOST_CXX), or gcc on PATH."""
+    if os.environ.get('WEATHER_HOST_CC'):
+        return os.environ['WEATHER_HOST_CC']
+    cxx = os.environ.get('WEATHER_HOST_CXX')
+    if cxx:
+        sibling = Path(cxx).with_name('gcc' + Path(cxx).suffix)
+        if sibling.is_file():
+            return str(sibling)
+    return shutil.which('gcc')
+
 def prepare():
     folder = ROOT / 'build/quick-flash-packages' / (datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:6])
     (folder / 'assets').mkdir(parents=True)
@@ -109,9 +131,9 @@ def prepare():
         shutil.copyfile(ROOT / 'assets/fs' / name, folder / 'assets' / name)
     for source, target in [('bootloader/bootloader.bin','bootloader.bin'), ('partition_table/partition-table.bin','partition-table.bin'), ('weather_epaper.bin','firmware.bin')]:
         shutil.copyfile(ROOT / 'build' / source, folder / target)
-    cc = os.environ.get('WEATHER_HOST_CC') or shutil.which('gcc')
+    cc = host_cc()
     if not cc:
-        raise SystemExit('Host gcc not found: add it to PATH or set WEATHER_HOST_CC')
+        raise SystemExit('Host gcc not found: pass -Cc to prepare_quick_flash.ps1, set WEATHER_HOST_CC, or add gcc to PATH')
     lfs = ROOT / 'managed_components/joltwallet__littlefs/src/littlefs'
     subprocess.run([cc, '-O2', '-DLFS_NO_DEBUG', '-DLFS_NO_WARN', '-DLFS_NO_ERROR', '-I' + str(lfs), str(ROOT / 'tools/flash_resources.c'), str(lfs / 'lfs.c'), str(lfs / 'lfs_util.c'), '-o', str(folder / 'fscheck.exe')], check=True)
     check_resource_table(folder / 'assets')
@@ -129,7 +151,9 @@ def prepare():
     temp.write_text(json.dumps({'folder':folder.relative_to(ROOT).as_posix()}), encoding='utf-8')
     os.replace(temp, POINTER)
     load_package()
-    print('烧录包已准备完成（后续烧录不再编译）：' + str(folder))
+    # Only after the new package is published and re-verified.
+    removed = prune_packages(folder)
+    print('烧录包已准备完成（后续烧录不再编译）：' + str(folder) + (f'；已删除 {removed} 个旧包' if removed else ''))
 
 if __name__ == '__main__':
     prepare()
